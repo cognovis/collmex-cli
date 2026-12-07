@@ -1,738 +1,546 @@
-"""Tests for Collmex web automation (playwright-cli wrapper)."""
+"""Tests for Collmex web automation (playwright-cli wrapper).
+
+The HTML fixtures under ``tests/fixtures/web`` follow the markup of the live
+Collmex pages; every name, IBAN and amount in them is made up.
+"""
 
 import json
-from unittest.mock import MagicMock, call, patch
+import subprocess
+from datetime import date
+from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from typer.testing import CliRunner
 
+from collmex_cli import web as web_module
 from collmex_cli.app_config import AppConfig
 from collmex_cli.main import app
 from collmex_cli.web import (
+    LOGIN_JS,
     CollmexWeb,
     CollmexWebError,
-    _extract_ref,
-    _find_all_refs_by_role,
-    _find_ref_by_role,
-    _find_ref_by_text,
-    _find_ref_for_button,
-    _find_ref_for_combobox,
-    _find_ref_for_textbox,
-    _parse_snapshot_table,
+    PlaywrightCliError,
+    PlaywrightSession,
+    find_option_value,
+    parse_import_result,
+    parse_statement_rows,
 )
 
 runner = CliRunner()
+FIXTURES = Path(__file__).parent / "fixtures" / "web"
 
-SAMPLE_SNAPSHOT_TABLE = """\
-- table "Bank Statements"
-  - row "Datum Betrag Text Status"
-    - columnheader "Datum" [ref=h1]
-    - columnheader "Betrag" [ref=h2]
-    - columnheader "Text" [ref=h3]
-    - columnheader "Status" [ref=h4]
-  - row "2026-03-01 -150.00 ACME Corp Zu buchen"
-    - cell "2026-03-01" [ref=c1]
-    - cell "-150.00" [ref=c2]
-    - cell "ACME Corp" [ref=c3]
-    - cell "Zu buchen" [ref=c4]
-  - row "2026-03-02 250.00 Payment received Zu buchen"
-    - cell "2026-03-02" [ref=c5]
-    - cell "250.00" [ref=c6]
-    - cell "Payment received" [ref=c7]
-    - cell "Zu buchen" [ref=c8]
-"""
 
-SAMPLE_SNAPSHOT_FORM = """\
-- heading "Bankkonto-Auszug importieren" [ref=h1]
-- combobox "Bankkonto:" [ref=s1]
-  - option "Postbank -Giro- Hamburg"
-  - option "Fyrst 62444500"
-- button "Choose File" [ref=f1]
-- button "Importieren" [ref=b1]
-"""
-
-SAMPLE_SNAPSHOT_LOGIN_PAGE = """\
-- heading "Anmelden" [ref=h1]
-- textbox "Benutzer:" [ref=e63]
-- textbox "Kennwort:" [ref=e67]
-- button "Anmelden" [ref=e51]
-"""
-
-SAMPLE_SNAPSHOT_LOGGED_IN = """\
-- navigation "Hauptmenu"
-  - link "Buchhaltung" [ref=m1]
-  - link "Abmelden" [ref=m2]
-"""
+def fixture(name: str) -> str:
+    return (FIXTURES / name).read_text()
 
 
 # =============================================================================
-# Snapshot parsing tests
+# Page parsing
 # =============================================================================
 
 
-class TestSnapshotParsing:
-    """Tests for snapshot parsing helper functions."""
+class TestStatementTable:
+    def test_rows_are_read_by_header_from_the_result_table(self):
+        rows = parse_statement_rows(fixture("statement_view_rows.html"))
 
-    def test_extract_ref(self):
-        assert _extract_ref('- button "Submit" [ref=b1]') == "b1"
-        assert _extract_ref('- text "No ref here"') is None
-
-    def test_find_ref_by_role(self):
-        assert _find_ref_by_role(SAMPLE_SNAPSHOT_FORM, "combobox") == "s1"
-        assert _find_ref_by_role(SAMPLE_SNAPSHOT_FORM, "checkbox") is None
-
-    def test_find_all_refs_by_role(self):
-        snapshot = """\
-- combobox "Account" [ref=s1]
-- combobox "Status" [ref=s2]
-- button "Go" [ref=b1]
-"""
-        refs = _find_all_refs_by_role(snapshot, "combobox")
-        assert refs == ["s1", "s2"]
-
-    def test_find_ref_by_text(self):
-        assert _find_ref_by_text(SAMPLE_SNAPSHOT_FORM, "Importieren") == "b1"
-        assert _find_ref_by_text(SAMPLE_SNAPSHOT_FORM, "Nonexistent") is None
-
-    def test_find_ref_for_textbox(self):
-        assert _find_ref_for_textbox(SAMPLE_SNAPSHOT_LOGIN_PAGE, "Benutzer:") == "e63"
-        assert _find_ref_for_textbox(SAMPLE_SNAPSHOT_LOGIN_PAGE, "Kennwort:") == "e67"
-        assert _find_ref_for_textbox(SAMPLE_SNAPSHOT_LOGIN_PAGE, "Nope") is None
-
-    def test_find_ref_for_button(self):
-        assert _find_ref_for_button(SAMPLE_SNAPSHOT_LOGIN_PAGE, "Anmelden") == "e51"
-        assert _find_ref_for_button(SAMPLE_SNAPSHOT_LOGIN_PAGE, "Nope") is None
-
-    def test_parse_table(self):
-        rows = _parse_snapshot_table(SAMPLE_SNAPSHOT_TABLE)
-        assert len(rows) == 2
-        assert rows[0] == {
-            "Datum": "2026-03-01",
-            "Betrag": "-150.00",
-            "Text": "ACME Corp",
-            "Status": "Zu buchen",
+        data = [row for row in rows if "warning" not in row]
+        assert [row["Datum"] for row in data] == ["02.03.2031", "03.03.2031", "03.03.2031", "04.03.2031"]
+        assert data[0] == {
+            "Datum": "02.03.2031",
+            "Name, Konto Nr, Buchungstext": "Beispiel Lieferant AG, DE00111122223333444455, Lastschrift",
+            "Verwendungszweck": "Rechnung 1001 vom 27.02.2031, Kategorie: Ausgaben - Software",
+            "Betrag": "-119,00",
+            "Saldo": "10.381,00",
+            "Buchung Nr": "7",
         }
-        assert rows[1]["Betrag"] == "250.00"
+        # an empty cell stays in its column, a <br> separates words
+        assert data[2]["Verwendungszweck"] == ""
+        assert data[2]["Name, Konto Nr, Buchungstext"].startswith("Beispiel Versicherung DE00")
 
-    def test_parse_empty_table(self):
-        assert _parse_snapshot_table("") == []
+    def test_notice_row_is_kept_at_its_position_and_sum_row_is_dropped(self):
+        rows = parse_statement_rows(fixture("statement_view_rows.html"))
 
-    def test_parse_table_header_only(self):
-        snapshot = """\
-- row "A B C"
-  - columnheader "A" [ref=h1]
-  - columnheader "B" [ref=h2]
-  - columnheader "C" [ref=h3]
-"""
-        assert _parse_snapshot_table(snapshot) == []
+        assert len(rows) == 5
+        assert rows[2] == {"warning": "Achtung: Saldo stimmt nicht! Erwartet 11.571,00, im Auszug 11.471,00"}
+        assert not any("Summe" in value for row in rows for value in row.values())
+
+    def test_no_statements_is_an_empty_list(self):
+        assert parse_statement_rows(fixture("statement_view_empty.html")) == []
+
+    def test_page_without_table_and_without_empty_notice_is_an_error(self):
+        # the bare form page is what an unexpected Collmex answer looks like
+        with pytest.raises(CollmexWebError, match="layout may have changed"):
+            parse_statement_rows(fixture("statement_view_form.html"))
+
+
+class TestFormOptions:
+    def test_option_is_resolved_by_trimmed_text(self):
+        html = fixture("statement_view_form.html")
+
+        assert find_option_value(html, "group_bankkontoNr", "Hausbank 11112222") == "4"
+        assert find_option_value(html, "group_status", "Später buchen") == "2"
+        assert find_option_value(html, "group_status", "") == "-1"
+
+    def test_unknown_option_names_the_available_ones(self):
+        with pytest.raises(CollmexWebError, match="Available: .*'Kreditkarte'"):
+            find_option_value(fixture("import_form.html"), "group_bankkontoNr", "Sparkasse")
+
+
+class TestImportResult:
+    def test_page_without_confirmation_is_an_error(self):
+        with pytest.raises(CollmexWebError, match="did not confirm"):
+            parse_import_result(fixture("import_form.html"))
 
 
 # =============================================================================
-# CollmexWeb class tests
+# Collmex pages over a fake browser session
 # =============================================================================
 
 
-class TestCollmexWeb:
-    """Tests for CollmexWeb with mocked playwright-cli calls."""
+class FakeSession:
+    """Stands in for PlaywrightSession: answers requests with fixture pages."""
 
-    @pytest.fixture()
-    def web(self):
-        """Create a CollmexWeb instance with mocked config.
+    def __init__(self, logged_in: bool = True, login_works: bool = True, results=None):
+        self.logged_in = logged_in
+        self.login_works = login_works
+        self.results = results or (lambda args: fixture("statement_view_rows.html"))
+        self.requests: list[dict] = []
+        self.logins: list[dict] = []
+        self.closed = False
 
-        Mocks both _pcli and _snapshot so no real playwright-cli calls are made.
-        Tests should set web._pcli.side_effect to control return values.
-        The _snapshot mock delegates to _pcli to consume side_effect values.
-        """
-        config = MagicMock()
-        config.customer_id = "12345"
-        config.username = "testuser"
-        config.password = "testpass"
-        config.web_username = "testuser"
-        config.web_password = "testpass"
-        app_cfg = AppConfig(
-            bank_accounts={"Geschaeftskonto": 1200},
-            bank_accounts_web={"Geschaeftskonto": "Postbank -Giro- Hamburg"},
+    def run(self, code, secrets=(), **args):
+        if code is LOGIN_JS:
+            self.logins.append({"secrets": secrets, **args})
+            self.logged_in = self.login_works
+            return {"logged_in": self.login_works}
+        if not self.logged_in:
+            return {"login_required": True}
+        self.requests.append(args)
+        page = args["url"].rsplit(",", 1)[1]
+        if args["submit"] == "anzeigen":
+            return {"html": self.results(args)}
+        if args["submit"] == "import":
+            return {"html": fixture("import_result.html")}
+        return {"html": fixture({"ums": "statement_view_form.html", "umsimp": "import_form.html"}[page])}
+
+    def close(self):
+        self.closed = True
+
+
+class FakeCredentials:
+    customer_id = "12345"
+    username = "api-user"
+    password = "api-secret"
+    web_username = "web-user"
+    web_password = "web-secret"
+
+
+APP_CONFIG = AppConfig(
+    bank_accounts={"Hausbank (1200)": 1200, "Festgeld (1230)": 1230},
+    bank_accounts_web={"Hausbank (1200)": "Hausbank 11112222", "Festgeld (1230)": "Festgeld 11112233"},
+)
+
+
+def make_web(session: FakeSession, notices: list[str] | None = None) -> CollmexWeb:
+    return CollmexWeb(
+        config=FakeCredentials(),
+        app_config=APP_CONFIG,
+        session=session,
+        on_notice=(notices if notices is not None else []).append,
+    )
+
+
+class TestStatementView:
+    def test_form_is_submitted_by_field_name_with_the_resolved_account_option(self):
+        session = FakeSession()
+
+        make_web(session).view_statements("Hausbank (1200)", date_from="2031-03-01", status="Zu buchen")
+
+        submitted = session.requests[-1]
+        assert submitted["url"] == "https://www.collmex.de/c.cmx?12345,1,ums"
+        assert submitted["submit"] == "anzeigen"
+        assert submitted["selects"] == {"group_bankkontoNr": "4", "group_status": "0"}
+        assert submitted["fills"] == {"group_datumVon": "01.03.2031", "group_datumBis": ""}
+
+    def test_without_status_the_filter_is_reset_to_all(self):
+        session = FakeSession()
+
+        make_web(session).view_statements("Hausbank (1200)")
+
+        assert session.requests[-1]["selects"]["group_status"] == "-1"
+        assert "group_datumVon" not in session.requests[-1]["fills"]  # Collmex's default stays
+
+    def test_statements_are_normalized_with_warning_entries(self):
+        statements = make_web(FakeSession()).get_statements("Hausbank (1200)")
+
+        assert [s["status"] for s in statements] == ["booked", "pending", "warning", "deferred", "excluded"]
+        assert statements[0]["booking_nr"] == 7
+        assert statements[1] == {
+            "date": "03.03.2031",
+            "name": "Muster Kunde GmbH, DE00111122223333444466, Gutschrift",
+            "purpose": "RE 2031-0042",
+            "amount": "1.190,00",
+            "balance": "11.571,00",
+            "status": "pending",
+            "booking_nr": None,
+            "account": "Hausbank (1200)",
+        }
+        assert statements[2]["message"].startswith("Achtung: Saldo stimmt nicht!")
+
+    def test_pending_bookings_ask_for_zu_buchen_without_date_limit(self):
+        session = FakeSession()
+
+        make_web(session).get_pending_bookings("Hausbank (1200)")
+
+        assert session.requests[-1]["selects"]["group_status"] == "0"
+        assert session.requests[-1]["fills"] == {"group_datumVon": "01.01.2000", "group_datumBis": ""}
+
+    def test_last_statement_date_is_the_newest_row_date(self):
+        found = make_web(FakeSession()).get_last_statement_date("Hausbank (1200)", today=date(2031, 3, 10))
+
+        assert found == {"last_date": date(2031, 3, 4)}
+
+    def test_last_statement_date_widens_the_range_to_the_whole_account(self):
+        recent = "08.12.2030"
+
+        def results(args):
+            empty = args["fills"]["group_datumVon"] == recent
+            return fixture("statement_view_empty.html" if empty else "statement_view_rows.html")
+
+        found = make_web(FakeSession(results=results)).get_last_statement_date(
+            "Hausbank (1200)", today=date(2031, 3, 10)
         )
-        w = CollmexWeb(config=config, app_config=app_cfg, session="test-session")
-        # Override _snapshot to just call _pcli("snapshot") so side_effect works
-        def fake_snapshot():
-            return w._pcli("snapshot")
+        assert found["last_date"] == date(2031, 3, 4)
 
-        w._snapshot = fake_snapshot
-        return w
+        session = FakeSession(results=lambda args: fixture("statement_view_empty.html"))
+        nothing = make_web(session).get_last_statement_date("Festgeld (1230)", today=date(2031, 3, 10))
+        assert nothing == {"reason": "No statement row since 2000-01-01"}
+        assert session.requests[-1]["fills"]["group_datumVon"] == "01.01.2000"
 
-    def test_resolve_account_web_name(self, web):
-        assert web._resolve_account_web_name("Geschaeftskonto") == "Postbank -Giro- Hamburg"
 
-    def test_resolve_account_web_name_fallback(self, web):
-        assert web._resolve_account_web_name("Unknown") == "Unknown"
+class TestLogin:
+    def test_open_logged_in_session_is_used_without_login(self):
+        session = FakeSession(logged_in=True)
+        notices: list[str] = []
 
-    def test_ensure_browser_opens(self, web):
-        web._pcli = MagicMock(return_value="")
-        web._ensure_browser()
-        web._pcli.assert_called_once_with("open", "https://www.collmex.de")
-        assert web._browser_opened
+        make_web(session, notices).view_statements("Hausbank (1200)")
 
-    def test_ensure_browser_idempotent(self, web):
-        web._pcli = MagicMock()
-        web._browser_opened = True
-        web._ensure_browser()
-        web._pcli.assert_not_called()
+        assert session.logins == []
+        assert notices == []
 
-    def test_ensure_logged_in_already(self, web):
-        """If snapshot shows 'Abmelden', no login attempt is made."""
-        web._pcli = MagicMock(side_effect=[
-            "",  # open
-            SAMPLE_SNAPSHOT_LOGGED_IN,  # snapshot to check login
-        ])
-        web._ensure_logged_in()
-        assert web._pcli.call_count == 2
+    def test_login_happens_when_collmex_shows_the_login_form(self):
+        session = FakeSession(logged_in=False)
+        notices: list[str] = []
 
-    def test_login(self, web):
-        """Login fills form fields and clicks submit."""
-        web._pcli = MagicMock(side_effect=[
-            "",  # goto login page
-            SAMPLE_SNAPSHOT_LOGIN_PAGE,  # snapshot
-            "",  # fill username
-            "",  # fill password
-            "",  # click Anmelden
-        ])
-        web._login()
-        calls = web._pcli.call_args_list
-        assert calls[0] == call("goto", "https://www.collmex.de/cgi-bin/cgi.exe?12345,0")
-        assert calls[2] == call("fill", "e63", "testuser")
-        assert calls[3] == call("fill", "e67", "testpass")
-        assert calls[4] == call("click", "e51")
+        rows = make_web(session, notices).view_statements("Hausbank (1200)")
 
-    def test_upload_statement(self, web, tmp_path):
-        """Upload statement calls correct playwright-cli sequence."""
-        stmt_file = tmp_path / "test.mt940"
-        stmt_file.write_text("MT940 data")
+        assert len(rows) == 5
+        assert len(session.logins) == 1
+        login = session.logins[0]
+        assert (login["user"], login["password"]) == ("web-user", "web-secret")
+        assert login["secrets"] == ("web-secret",)
+        assert login["url"] == "https://www.collmex.de/cgi-bin/cgi.exe?12345,0"
+        assert "any other session of this user" in notices[0]
 
-        web._pcli = MagicMock(side_effect=[
-            "",  # open
-            SAMPLE_SNAPSHOT_LOGGED_IN,  # check login (already logged in)
-            "",  # goto import page
-            SAMPLE_SNAPSHOT_FORM,  # snapshot form
-            "",  # select account
-            SAMPLE_SNAPSHOT_FORM,  # snapshot after select (refs may change)
-            "",  # click Choose File
-            "",  # upload file
-            SAMPLE_SNAPSHOT_FORM,  # snapshot after upload
-            "",  # click Importieren
-            '- text "3 Buchungen importiert" [ref=msg1]',  # result snapshot
-        ])
+    def test_rejected_login_is_an_error(self):
+        with pytest.raises(CollmexWebError, match="Login failed"):
+            make_web(FakeSession(logged_in=False, login_works=False)).view_statements("Hausbank (1200)")
 
-        result = web.upload_statement(stmt_file, "Geschaeftskonto")
-        assert result["status"] == "ok"
-        assert "importiert" in result["message"]
 
-        # Verify the click-then-upload sequence
-        calls = web._pcli.call_args_list
-        # Find the click "Choose File" and upload calls
-        click_file_idx = next(
-            i for i, c in enumerate(calls) if c == call("click", "f1")
-        )
-        upload_idx = next(
-            i for i, c in enumerate(calls)
-            if c[0][0] == "upload"
-        )
-        assert click_file_idx < upload_idx
+class TestUpload:
+    def test_upload_sends_the_file_to_the_resolved_account(self, tmp_path):
+        statement = tmp_path / "statement.sta"
+        statement.write_text(":20:TEST")
+        session = FakeSession()
 
-    def test_upload_statement_no_new_transactions(self, web, tmp_path):
-        """'keine neuen' in result is treated as success."""
-        stmt_file = tmp_path / "test.mt940"
-        stmt_file.write_text("MT940 data")
+        result = make_web(session).upload_statement(statement, "Festgeld (1230)")
 
-        web._pcli = MagicMock(side_effect=[
-            "",  # open
-            SAMPLE_SNAPSHOT_LOGGED_IN,  # check login
-            "",  # goto import page
-            SAMPLE_SNAPSHOT_FORM,  # snapshot form
-            "",  # select account
-            SAMPLE_SNAPSHOT_FORM,  # snapshot after select
-            "",  # click Choose File
-            "",  # upload file
-            SAMPLE_SNAPSHOT_FORM,  # snapshot after upload
-            "",  # click Importieren
-            '- text "Es gibt keine neuen Umsätze" [ref=msg1]',  # result
-        ])
+        assert result == {"imported": 57, "auto_booked": 2}
+        submitted = session.requests[-1]
+        assert submitted["url"].endswith(",1,umsimp")
+        assert submitted["submit"] == "import"
+        assert submitted["selects"] == {"group_bankkontoNr": "5"}
+        assert submitted["files"] == {"group_fileName": str(statement.resolve())}
 
-        result = web.upload_statement(stmt_file, "Geschaeftskonto")
-        assert result["status"] == "ok"
-        assert "No new transactions" in result["message"]
+    def test_missing_file_is_refused_before_any_request(self, tmp_path):
+        session = FakeSession()
 
-    def test_upload_statement_file_not_found(self, web, tmp_path):
-        """Missing file raises CollmexWebError."""
         with pytest.raises(CollmexWebError, match="File not found"):
-            web.upload_statement(tmp_path / "nonexistent.mt940", "Geschaeftskonto")
-
-    def test_upload_statement_error(self, web, tmp_path):
-        """Error in import raises CollmexWebError."""
-        stmt_file = tmp_path / "test.mt940"
-        stmt_file.write_text("bad data")
-
-        web._pcli = MagicMock(side_effect=[
-            "",  # open
-            SAMPLE_SNAPSHOT_LOGGED_IN,  # check login (already logged in)
-            "",  # goto import page
-            SAMPLE_SNAPSHOT_FORM,  # snapshot form
-            "",  # select
-            SAMPLE_SNAPSHOT_FORM,  # snapshot after select
-            "",  # click Choose File
-            "",  # upload
-            SAMPLE_SNAPSHOT_FORM,  # snapshot after upload
-            "",  # click import
-            '- text "Fehler: Ungültiges Format" [ref=err1]',  # error result
-        ])
-
-        with pytest.raises(CollmexWebError, match="Import failed"):
-            web.upload_statement(stmt_file, "Geschaeftskonto")
-
-    def test_upload_statement_button_not_found(self, web, tmp_path):
-        """Missing import button raises CollmexWebError."""
-        stmt_file = tmp_path / "test.mt940"
-        stmt_file.write_text("MT940 data")
-
-        web._pcli = MagicMock(side_effect=[
-            "",  # open
-            SAMPLE_SNAPSHOT_LOGGED_IN,  # check login (already logged in)
-            "",  # goto import page
-            SAMPLE_SNAPSHOT_FORM,  # snapshot form
-            "",  # select account
-            SAMPLE_SNAPSHOT_FORM,  # snapshot after select (refs may change)
-            "",  # click Choose File
-            "",  # upload file
-            '- text "Upload complete" [ref=msg1]',  # snapshot after upload
-        ])
-
-        with pytest.raises(CollmexWebError, match="Import button not found"):
-            web.upload_statement(stmt_file, "Geschaeftskonto")
-
-    def test_upload_statement_false_positive(self, web, tmp_path):
-        """Unrecognized result snapshot raises CollmexWebError."""
-        stmt_file = tmp_path / "test.mt940"
-        stmt_file.write_text("MT940 data")
-
-        web._pcli = MagicMock(side_effect=[
-            "",  # open
-            SAMPLE_SNAPSHOT_LOGGED_IN,  # check login (already logged in)
-            "",  # goto import page
-            SAMPLE_SNAPSHOT_FORM,  # snapshot form
-            "",  # select account
-            SAMPLE_SNAPSHOT_FORM,  # snapshot after select (refs may change)
-            "",  # click Choose File
-            "",  # upload file
-            SAMPLE_SNAPSHOT_FORM,  # snapshot after upload
-            "",  # click Importieren
-            '- text "Processing started" [ref=msg1]',  # result snapshot
-        ])
-
-        with pytest.raises(CollmexWebError, match="no success confirmation received"):
-            web.upload_statement(stmt_file, "Geschaeftskonto")
-
-    def test_get_pending_bookings(self, web):
-        """Pending bookings parses table correctly."""
-        web._pcli = MagicMock(side_effect=[
-            "",  # open
-            SAMPLE_SNAPSHOT_LOGGED_IN,  # check login (already logged in)
-            "",  # goto statement view
-            # snapshot with labeled comboboxes
-            '- combobox "Bankkonto:" [ref=s1]\n- combobox "Status:" [ref=s2]\n- button "Anzeigen" [ref=b1]',
-            "",  # eval select account
-            "",  # eval select status
-            "",  # click Anzeigen
-            SAMPLE_SNAPSHOT_TABLE,  # result table
-        ])
-
-        bookings = web.get_pending_bookings("Geschaeftskonto")
-        assert len(bookings) == 2
-        assert bookings[0]["Datum"] == "2026-03-01"
-        assert bookings[0]["Betrag"] == "-150.00"
-
-    def test_view_statements(self, web):
-        """View statements selects account, fills date, and parses table."""
-        view_snapshot = """\
-- combobox "Bankkonto:" [ref=s1]
-- textbox "Datum von:" [ref=d1]: 01.01.2026
-- button "Anzeigen" [ref=b1]
-"""
-        web._pcli = MagicMock(side_effect=[
-            "",  # open
-            SAMPLE_SNAPSHOT_LOGGED_IN,  # check login
-            "",  # goto statement view
-            view_snapshot,  # snapshot form
-            "",  # select account
-            "",  # fill date
-            view_snapshot,  # snapshot after fill (for Anzeigen button)
-            "",  # click Anzeigen
-            SAMPLE_SNAPSHOT_TABLE,  # result table
-        ])
-
-        rows = web.view_statements("Geschaeftskonto", date_from="01.02.2026")
-        assert len(rows) == 2
-        assert rows[0]["Datum"] == "2026-03-01"
-
-        # Verify date was filled
-        calls = web._pcli.call_args_list
-        fill_calls = [c for c in calls if c[0][0] == "fill"]
-        assert any("01.02.2026" in str(c) for c in fill_calls)
-
-    def test_view_statements_no_date(self, web):
-        """View statements without date still works (uses page default)."""
-        view_snapshot = """\
-- combobox "Bankkonto:" [ref=s1]
-- textbox "Datum von:" [ref=d1]: 18.02.2026
-- button "Anzeigen" [ref=b1]
-"""
-        web._pcli = MagicMock(side_effect=[
-            "",  # open
-            SAMPLE_SNAPSHOT_LOGGED_IN,  # check login
-            "",  # goto statement view
-            view_snapshot,  # snapshot form
-            "",  # select account
-            view_snapshot,  # snapshot for button
-            "",  # click Anzeigen
-            SAMPLE_SNAPSHOT_TABLE,  # result table
-        ])
-
-        rows = web.view_statements("Geschaeftskonto")
-        assert len(rows) == 2
-
-    def test_close_not_opened(self, web):
-        """Close on unopened browser is a no-op."""
-        web.close()  # Should not raise
+            make_web(session).upload_statement(tmp_path / "nope.sta", "Festgeld (1230)")
+        assert session.requests == []
 
 
 # =============================================================================
-# CLI command tests
+# playwright-cli process layer
 # =============================================================================
 
 
-class TestUploadStatementCommand:
-    """Tests for the upload-statement CLI command."""
+LIST_OPEN = "### Browsers\n- collmex:\n  - status: open\n  - browser-type: chrome-for-testing\n"
+LIST_OTHER = "### Browsers\n- other:\n  - status: open\n"
+# `list --all` groups the sessions by workspace and appends further sections
+LIST_ALL_ELSEWHERE = (
+    "### Browsers\n0123abcd:\n- other:\n  - status: open\n../books:\n- collmex:\n  - status: open\n"
+    '\n### Browser servers available for attach\n- browser "collmex":\n  - browser: chromium\n'
+)
+CHROME_MISSING = (
+    "Error: Daemon pid=1: Daemon process exited with code 1\n"
+    "[PlaywrightError: Chromium distribution 'chrome' is not found at /Applications/Google Chrome.app\n"
+    'Run "npx playwright install chrome"] {\n  log: []\n}\n    at ChildProcess.onexit (node:internal)\n'
+)
 
-    @patch("collmex_cli.main.load_config")
-    @patch("collmex_cli.web.CollmexWeb.close")
-    @patch("collmex_cli.web.CollmexWeb.upload_statement")
-    @patch("collmex_cli.web.CollmexWeb.__init__", return_value=None)
-    def test_upload_json(self, mock_init, mock_upload, mock_close, mock_load_config, tmp_path):
-        mock_load_config.return_value = AppConfig(
-            bank_accounts={"Geschaeftskonto": 1200},
-            bank_accounts_web={"Geschaeftskonto": "Postbank"},
-        )
-        mock_upload.return_value = {
-            "status": "ok",
-            "message": "3 imported",
-            "file": "test.mt940",
-            "account": "Geschaeftskonto",
-        }
-        stmt = tmp_path / "test.mt940"
-        stmt.write_text("MT940")
 
-        result = runner.invoke(
-            app, ["upload-statement", str(stmt), "--account", "Geschaeftskonto", "--json"]
-        )
-        assert result.exit_code == 0
-        assert '"status": "ok"' in result.output
+class FakeCli:
+    """Records playwright-cli invocations and answers them from a script."""
 
-    def test_upload_missing_file(self):
-        result = runner.invoke(app, ["upload-statement", "/nonexistent/file.mt940"])
+    def __init__(self, listing: str = LIST_OTHER, open_results: dict | None = None, run_code=(0, '{"ok": true}', "")):
+        self.listing = listing
+        self.listing_all = LIST_OTHER
+        self.open_results = open_results or {}
+        self.run_code = run_code
+        self.calls: list[dict] = []
+
+    def __call__(self, cmd, **kwargs):
+        self.calls.append({"cmd": cmd, **kwargs})
+        code, out, err = 0, "", ""
+        if "list" in cmd:
+            out = self.listing_all if "--all" in cmd else self.listing
+        elif "open" in cmd:
+            browser = next(a for a in cmd if a.startswith("--browser=")).split("=", 1)[1]
+            code, err = self.open_results.get(browser, (0, ""))
+        elif "run-code" in cmd:
+            code, out, err = self.run_code
+        return subprocess.CompletedProcess(cmd, code, out, err)
+
+    def commands(self) -> list[str]:
+        return [next(a for a in call["cmd"][1:] if not a.startswith("-")) for call in self.calls]
+
+
+@pytest.fixture
+def cli(monkeypatch):
+    fake = FakeCli()
+    monkeypatch.setattr(web_module.subprocess, "run", fake)
+    monkeypatch.delenv("PWTEST_SOCKETS_DIR", raising=False)
+    return fake
+
+
+class TestPlaywrightSession:
+    def test_short_socket_directory_is_set_unless_the_caller_set_one(self, cli, monkeypatch):
+        monkeypatch.setenv("TMPDIR", "/var/folders/zz/" + "x" * 90)
+        session = PlaywrightSession("collmex")
+        session.open()
+        session.close()
+
+        socket_dir = cli.calls[0]["env"]["PWTEST_SOCKETS_DIR"]
+        assert len(socket_dir) < 40
+        assert all(call["env"]["PWTEST_SOCKETS_DIR"] == socket_dir for call in cli.calls)
+
+        monkeypatch.setenv("PWTEST_SOCKETS_DIR", "/custom/sockets")
+        own = PlaywrightSession("collmex")
+        assert own._env["PWTEST_SOCKETS_DIR"] == "/custom/sockets"
+
+    def test_falls_back_to_the_next_installed_browser(self, cli):
+        cli.open_results = {"chromium": (1, CHROME_MISSING), "chrome": (1, CHROME_MISSING)}
+        session = PlaywrightSession("collmex")
+
+        session.open()
+
+        opened = [a for call in cli.calls for a in call["cmd"] if a.startswith("--browser=")]
+        assert opened == ["--browser=chromium", "--browser=chrome", "--browser=msedge"]
+        session.close()
+
+    def test_no_browser_installed_names_what_was_tried_and_how_to_configure(self, cli):
+        cli.open_results = dict.fromkeys(web_module.BROWSER_CANDIDATES, (1, CHROME_MISSING))
+
+        with pytest.raises(PlaywrightCliError) as error:
+            PlaywrightSession("collmex").open()
+
+        message = str(error.value)
+        assert "chromium: Chromium distribution 'chrome' is not found" in message
+        assert "webkit:" in message
+        assert "COLLMEX_WEB_BROWSER" in message and "[web] browser" in message
+        assert "ChildProcess" not in message  # no stack trace
+
+    def test_configured_browser_is_used_alone(self, cli):
+        cli.open_results = {"firefox": (1, CHROME_MISSING)}
+
+        with pytest.raises(PlaywrightCliError, match="configured browser 'firefox'"):
+            PlaywrightSession("collmex", browser="firefox").open()
+
+        assert [a for call in cli.calls for a in call["cmd"] if a.startswith("--browser=")] == ["--browser=firefox"]
+
+    def test_startup_failure_that_is_no_missing_browser_stops_the_fallback(self, cli):
+        cli.open_results = {"chromium": (1, "[PlaywrightError: Socket directory path is too long (113 bytes)]")}
+
+        with pytest.raises(PlaywrightCliError, match="Socket directory path is too long"):
+            PlaywrightSession("collmex").open()
+
+        assert cli.commands().count("open") == 1
+
+    def test_open_session_is_reused_and_left_open(self, cli):
+        cli.listing = LIST_OPEN
+        session = PlaywrightSession("collmex")
+
+        session.open()
+        session.run("return 1;")
+        session.close()
+
+        # `open` would replace the running browser, `close` would end somebody's login
+        assert cli.commands() == ["list", "run-code"]
+
+    def test_own_session_is_closed_unless_it_is_to_be_kept(self, cli):
+        session = PlaywrightSession("collmex")
+        session.open()
+        session.close()
+        assert cli.commands() == ["list", "list", "open", "close"]
+
+        cli.calls.clear()
+        kept = PlaywrightSession("collmex", keep_open=True)
+        kept.open()
+        kept.close()
+        assert cli.commands() == ["list", "list", "open"]
+
+    def test_session_open_in_another_workspace_stops_before_a_second_browser(self, cli):
+        cli.listing_all = LIST_ALL_ELSEWHERE
+
+        with pytest.raises(PlaywrightCliError, match=r"open in another workspace \(\.\./books\)"):
+            PlaywrightSession("collmex").open()
+
+        assert "open" not in cli.commands()
+
+    def test_arguments_travel_in_a_private_file_not_on_the_command_line(self, cli):
+        seen: dict = {}
+        original = cli.__call__
+
+        def capture(cmd, **kwargs):
+            for arg in cmd:
+                if arg.startswith("--filename="):
+                    path = Path(arg.split("=", 1)[1])
+                    seen["content"] = path.read_text()
+                    seen["mode"] = path.stat().st_mode & 0o777
+            return original(cmd, **kwargs)
+
+        with patch.object(web_module.subprocess, "run", capture):
+            session = PlaywrightSession("collmex")
+            result = session.run("return args.password.length;", secrets=("hunter2-secret",), password="hunter2-secret")
+            session.close()
+
+        assert result == {"ok": True}
+        assert "hunter2-secret" in seen["content"]
+        assert seen["mode"] == 0o600
+        assert not any("hunter2-secret" in arg for call in cli.calls for arg in call["cmd"])
+
+    def test_secret_is_removed_from_error_text(self, cli):
+        cli.run_code = (1, "", "### Error\nError: page.fill: Timeout filling 'hunter2-secret' into input")
+        session = PlaywrightSession("collmex")
+
+        with pytest.raises(PlaywrightCliError) as error:
+            session.run("x", secrets=("hunter2-secret",), password="hunter2-secret")
+        session.close()
+
+        assert "hunter2-secret" not in str(error.value)
+        assert "page.fill: Timeout filling '***'" in str(error.value)
+
+
+# =============================================================================
+# CLI commands
+# =============================================================================
+
+
+@pytest.fixture
+def cli_web(monkeypatch):
+    """Run CLI commands against the fake browser session."""
+    session = FakeSession()
+    monkeypatch.setattr("collmex_cli.main.load_config", lambda: APP_CONFIG)
+    monkeypatch.setattr("collmex_cli.web.get_config", FakeCredentials)
+    monkeypatch.setattr("collmex_cli.web.PlaywrightSession", lambda **_settings: session)
+    return session
+
+
+class TestCommands:
+    def test_bank_statements_json_lists_rows_and_warnings(self, cli_web):
+        result = runner.invoke(app, ["bank-statements", "--all", "--from", "01.03.2031", "--status", "all", "--json"])
+
+        assert result.exit_code == 0, result.output
+        statements = json.loads(result.stdout)
+        assert len(statements) == 10  # two accounts, the fixture page each
+        assert {s["account"] for s in statements} == {"Hausbank (1200)", "Festgeld (1230)"}
+        assert sum(1 for s in statements if s["status"] == "warning") == 2
+        assert cli_web.closed
+
+    def test_bank_status_reports_the_last_statement_date_per_account(self, cli_web):
+        result = runner.invoke(app, ["bank-status", "--account", "1200", "--json"])
+
+        assert result.exit_code == 0, result.output
+        status = json.loads(result.stdout)
+        assert status["name"] == "Hausbank (1200)"
+        assert status["account"] == 1200
+        assert status["last_date"] == "2031-03-04"
+
+    def test_pending_bookings_json_keeps_the_collmex_columns(self, cli_web):
+        result = runner.invoke(app, ["pending-bookings", "--account", "Hausbank (1200)", "--json"])
+
+        assert result.exit_code == 0, result.output
+        bookings = json.loads(result.stdout)
+        assert bookings[1]["Buchung Nr"] == "Zu buchen"
+        assert bookings[2] == {"warning": "Achtung: Saldo stimmt nicht! Erwartet 11.571,00, im Auszug 11.471,00"}
+
+    def test_web_failure_exits_with_the_error_message(self, cli_web):
+        cli_web.results = lambda args: fixture("statement_view_form.html")
+
+        result = runner.invoke(app, ["bank-statements", "--json"])
+
         assert result.exit_code == 1
-        assert "File not found" in result.output
+        assert "layout may have changed" in result.output.replace("\n", " ")
+        assert cli_web.closed
 
-    @patch("collmex_cli.main.load_config")
-    def test_upload_no_account(self, mock_load_config, tmp_path):
-        mock_load_config.return_value = AppConfig(bank_accounts={})
-        # File must exist to get past the file-not-found check
-        stmt = tmp_path / "test.mt940"
-        stmt.write_text("data")
-        result = runner.invoke(app, ["upload-statement", str(stmt)])
+    def test_import_statements_starts_at_the_last_statement_row_and_compares_days(self, cli_web, monkeypatch):
+        monkeypatch.setattr(
+            "collmex_cli.main.load_config",
+            lambda: APP_CONFIG.model_copy(update={"mm_accounts": {"MM Hausbank": "Hausbank (1200)"}}),
+        )
+        exports: list[list[str]] = []
+
+        def fake_mm(cmd, **_kwargs):
+            exports.append(cmd)
+            # 04.03.2031 is in the statement view already, 05.03.2031 is new
+            Path(cmd[cmd.index("-o") + 1]).write_text(
+                ":20:X\n:25:1/2\n:28C:1/1\n:60F:C310303EUR100,00\n"
+                ":61:3103040304D9,90NMSCNONREF\n:86:805?00Entgelt?20Kontofuehrung 02/2031?32Musterbank\n"
+                ":61:3103050305C20,00NMSCNONREF\n:86:166?00Gutschrift?20Erstattung\n:62F:C310305EUR110,10\n-\n"
+            )
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        monkeypatch.setattr(subprocess, "run", fake_mm)
+
+        result = runner.invoke(app, ["import-statements", "--dry-run", "--json"])
+
+        assert result.exit_code == 0, result.output
+        assert exports[0][:6] == ["mm", "export", "-a", "MM Hausbank", "--from", "2031-03-04"]
+        plan = json.loads(result.stdout)[0]
+        assert [(d["day"], d["action"]) for d in plan["days"]] == [("2031-03-04", "skip"), ("2031-03-05", "import")]
+        assert not any(request["submit"] == "import" for request in cli_web.requests)
+
+    def test_unchecked_upload_refuses_dry_run_before_any_request(self, cli_web, tmp_path):
+        file = tmp_path / "export.sta"
+        file.write_text("x")
+
+        result = runner.invoke(app, ["upload-statement", str(file), "--unchecked", "--dry-run"])
+
         assert result.exit_code == 1
-        assert "No account" in result.output
+        assert cli_web.requests == []
 
-
-class TestPendingBookingsCommand:
-    """Tests for the pending-bookings CLI command."""
-
-    @patch("collmex_cli.main.load_config")
-    @patch("collmex_cli.web.CollmexWeb.close")
-    @patch("collmex_cli.web.CollmexWeb.get_pending_bookings")
-    @patch("collmex_cli.web.CollmexWeb.__init__", return_value=None)
-    def test_pending_json(self, mock_init, mock_get, mock_close, mock_load_config):
-        mock_load_config.return_value = AppConfig(
-            bank_accounts={"Geschaeftskonto": 1200},
-            bank_accounts_web={},
+    def test_import_statements_reports_a_failed_export(self, cli_web, monkeypatch):
+        monkeypatch.setattr(
+            "collmex_cli.main.load_config",
+            lambda: APP_CONFIG.model_copy(update={"mm_accounts": {"MM Hausbank": "Hausbank (1200)"}}),
         )
-        mock_get.return_value = [
-            {"Datum": "2026-03-01", "Betrag": "-150.00", "Text": "ACME"},
-        ]
-
-        result = runner.invoke(
-            app, ["pending-bookings", "--account", "Geschaeftskonto", "--json"]
+        monkeypatch.setattr(
+            subprocess, "run", lambda cmd, **_k: subprocess.CompletedProcess(cmd, 1, "", "Operation not permitted")
         )
-        assert result.exit_code == 0
-        assert "2026-03-01" in result.output
-        assert "-150.00" in result.output
 
-    @patch("collmex_cli.main.load_config")
-    @patch("collmex_cli.web.CollmexWeb.close")
-    @patch("collmex_cli.web.CollmexWeb.get_pending_bookings")
-    @patch("collmex_cli.web.CollmexWeb.__init__", return_value=None)
-    def test_pending_empty(self, mock_init, mock_get, mock_close, mock_load_config):
-        mock_load_config.return_value = AppConfig(
-            bank_accounts={"Geschaeftskonto": 1200},
-            bank_accounts_web={},
-        )
-        mock_get.return_value = []
-
-        result = runner.invoke(
-            app, ["pending-bookings", "--account", "Geschaeftskonto"]
-        )
-        assert result.exit_code == 0
-        assert "No pending bookings" in result.output
-
-    @patch("collmex_cli.main.load_config")
-    def test_pending_no_account(self, mock_load_config):
-        mock_load_config.return_value = AppConfig(bank_accounts={})
-        result = runner.invoke(app, ["pending-bookings"])
-        assert result.exit_code == 1
-        assert "No account" in result.output
-
-
-# =============================================================================
-# AppConfig web mapping tests
-# =============================================================================
-
-
-class TestAppConfigWeb:
-    """Tests for bank_accounts_web in AppConfig."""
-
-    def test_load_config_with_web_mapping(self, tmp_path):
-        config_file = tmp_path / "config.toml"
-        config_file.write_text(
-            '[bank_accounts]\n'
-            'Geschaeftskonto = 1200\n\n'
-            '[bank_accounts_web]\n'
-            'Geschaeftskonto = "Postbank -Giro- Hamburg"\n'
-        )
-        with patch("collmex_cli.app_config.config_path", return_value=config_file):
-            from collmex_cli.app_config import load_config
-            cfg = load_config()
-        assert cfg.bank_accounts_web == {"Geschaeftskonto": "Postbank -Giro- Hamburg"}
-
-    def test_load_config_without_web_mapping(self, tmp_path):
-        config_file = tmp_path / "config.toml"
-        config_file.write_text('[bank_accounts]\nKonto = 1200\n')
-        with patch("collmex_cli.app_config.config_path", return_value=config_file):
-            from collmex_cli.app_config import load_config
-            cfg = load_config()
-        assert cfg.bank_accounts_web == {}
-
-    def test_load_config_with_mm_accounts(self, tmp_path):
-        config_file = tmp_path / "config.toml"
-        config_file.write_text(
-            '[bank_accounts]\n'
-            '"Fyrst (1200)" = 1200\n\n'
-            '[mm_accounts]\n'
-            '"Fyrst Base" = "Fyrst (1200)"\n'
-        )
-        with patch("collmex_cli.app_config.config_path", return_value=config_file):
-            from collmex_cli.app_config import load_config
-            cfg = load_config()
-        assert cfg.mm_accounts == {"Fyrst Base": "Fyrst (1200)"}
-
-
-# =============================================================================
-# get_statements / bank-statements tests
-# =============================================================================
-
-
-class TestGetStatements:
-    """Tests for CollmexWeb.get_statements() normalisation."""
-
-    def test_normalises_statuses(self):
-        """get_statements maps Buchung Nr to structured status."""
-        raw_rows = [
-            {"Datum": "01.03.2026", "Name, Konto Nr, Buchungstext": "ACME",
-             "Verwendungszweck": "Invoice 123", "Betrag": "-100,00",
-             "Saldo": "1.000,00", "Buchung Nr": "Zu buchen"},
-            {"Datum": "02.03.2026", "Name, Konto Nr, Buchungstext": "Bob",
-             "Verwendungszweck": "Transfer", "Betrag": "500,00",
-             "Saldo": "1.500,00", "Buchung Nr": "42"},
-            {"Datum": "03.03.2026", "Name, Konto Nr, Buchungstext": "Deferred",
-             "Verwendungszweck": "Later", "Betrag": "-50,00",
-             "Saldo": "1.450,00", "Buchung Nr": "Später buchen"},
-            {"Datum": "04.03.2026", "Name, Konto Nr, Buchungstext": "Skip",
-             "Verwendungszweck": "Nope", "Betrag": "-10,00",
-             "Saldo": "1.440,00", "Buchung Nr": "Nicht buchen"},
-        ]
-        config = MagicMock()
-        config.customer_id = "12345"
-        config.username = "u"
-        config.password = "p"
-        config.web_username = "u"
-        config.web_password = "p"
-        app_cfg = AppConfig(
-            bank_accounts={"Konto": 1200},
-            bank_accounts_web={"Konto": "Postbank"},
-        )
-        w = CollmexWeb(config=config, app_config=app_cfg, session="test")
-        w.view_statements = MagicMock(return_value=raw_rows)
-
-        result = w.get_statements("Konto", date_from="01.03.2026")
-
-        assert len(result) == 4
-        assert result[0]["status"] == "pending"
-        assert result[0]["booking_nr"] is None
-        assert result[0]["date"] == "01.03.2026"
-        assert result[0]["amount"] == "-100,00"
-        assert result[1]["status"] == "booked"
-        assert result[1]["booking_nr"] == 42
-        assert result[2]["status"] == "deferred"
-        assert result[3]["status"] == "excluded"
-        # All should have account set
-        assert all(s["account"] == "Konto" for s in result)
-
-
-class TestBankStatementsCommand:
-    """Tests for the bank-statements CLI command."""
-
-    @patch("collmex_cli.main.load_config")
-    @patch("collmex_cli.web.CollmexWeb.close")
-    @patch("collmex_cli.web.CollmexWeb.get_statements")
-    @patch("collmex_cli.web.CollmexWeb.__init__", return_value=None)
-    def test_json_output(self, mock_init, mock_get, mock_close, mock_load_config):
-        mock_load_config.return_value = AppConfig(
-            bank_accounts={"Konto": 1200},
-            bank_accounts_web={"Konto": "Postbank"},
-        )
-        mock_get.return_value = [
-            {"date": "01.03.2026", "name": "ACME", "purpose": "Inv",
-             "amount": "-100,00", "balance": "1000", "status": "pending",
-             "booking_nr": None, "account": "Konto"},
-        ]
-        result = runner.invoke(
-            app, ["bank-statements", "--account", "Konto", "--json"]
-        )
-        assert result.exit_code == 0
-        data = json.loads(result.output)
-        assert len(data) == 1
-        assert data[0]["status"] == "pending"
-
-    @patch("collmex_cli.main.load_config")
-    def test_invalid_status(self, mock_load_config):
-        mock_load_config.return_value = AppConfig(bank_accounts={"K": 1200})
-        result = runner.invoke(
-            app, ["bank-statements", "--status", "nope"]
-        )
-        assert result.exit_code == 1
-        assert "Unknown status" in result.output
-
-    @patch("collmex_cli.main.load_config")
-    def test_no_account(self, mock_load_config):
-        mock_load_config.return_value = AppConfig(bank_accounts={})
-        result = runner.invoke(app, ["bank-statements"])
-        assert result.exit_code == 1
-        assert "No account" in result.output
-
-
-# =============================================================================
-# Additional snapshot helper tests
-# =============================================================================
-
-
-class TestFindRefForCombobox:
-    """Tests for _find_ref_for_combobox helper."""
-
-    def test_find_combobox_by_label(self):
-        snapshot = '- combobox "Bankkonto:" [ref=e62]\n- combobox "Status:" [ref=e68]'
-        assert _find_ref_for_combobox(snapshot, "Bankkonto:") == "e62"
-        assert _find_ref_for_combobox(snapshot, "Status:") == "e68"
-
-    def test_find_combobox_not_found(self):
-        snapshot = '- combobox "Bankkonto:" [ref=e62]'
-        assert _find_ref_for_combobox(snapshot, "Nope") is None
-
-
-# =============================================================================
-# Import Statements CLI tests
-# =============================================================================
-
-
-class TestImportStatementsCommand:
-    """Tests for the import-statements CLI command."""
-
-    @patch("collmex_cli.main.load_config")
-    def test_no_mm_accounts(self, mock_load_config):
-        mock_load_config.return_value = AppConfig(
-            bank_accounts={"Fyrst (1200)": 1200},
-            mm_accounts={},
-        )
         result = runner.invoke(app, ["import-statements"])
+
         assert result.exit_code == 1
-        assert "No MoneyMoney accounts" in result.output
-
-    @patch("collmex_cli.main.load_config")
-    def test_account_not_found(self, mock_load_config):
-        mock_load_config.return_value = AppConfig(
-            bank_accounts={"Fyrst (1200)": 1200},
-            mm_accounts={"Fyrst Base": "Fyrst (1200)"},
-        )
-        result = runner.invoke(app, ["import-statements", "--account", "Nonexistent"])
-        assert result.exit_code == 1
-        assert "not found" in result.output
-
-    @patch("subprocess.run")
-    @patch("collmex_cli.main.CollmexClient")
-    @patch("collmex_cli.web.CollmexWeb.close")
-    @patch("collmex_cli.web.CollmexWeb.upload_statement")
-    @patch("collmex_cli.web.CollmexWeb.__init__", return_value=None)
-    @patch("collmex_cli.main.load_config")
-    def test_import_single_account(
-        self, mock_load_config, mock_web_init, mock_upload, mock_close,
-        mock_client_cls, mock_subprocess, tmp_path,
-    ):
-        from datetime import date as d
-
-        mock_load_config.return_value = AppConfig(
-            bank_accounts={"Fyrst (1200)": 1200},
-            bank_accounts_web={"Fyrst (1200)": "Fyrst 62444500"},
-            mm_accounts={"Fyrst Base": "Fyrst (1200)"},
-        )
-
-        # Mock CollmexClient context manager
-        mock_client = MagicMock()
-        mock_client.get_last_bank_booking_date.return_value = {
-            "last_date": d(2026, 2, 18),
-            "account": 1200,
-            "fiscal_year": 2026,
-            "booking_count": 10,
-        }
-        mock_client_cls.return_value.__enter__ = MagicMock(return_value=mock_client)
-        mock_client_cls.return_value.__exit__ = MagicMock(return_value=False)
-
-        # Mock mm export — write some data to the tmp file
-        def fake_mm_export(*args, **kwargs):
-            # The command includes -o <path>, find the output path
-            cmd = args[0] if args else kwargs.get("args", [])
-            out_idx = cmd.index("-o") + 1
-            from pathlib import Path
-            Path(cmd[out_idx]).write_text(":20:STMT\n")
-            return MagicMock(returncode=0, stderr="")
-
-        mock_subprocess.side_effect = fake_mm_export
-
-        mock_upload.return_value = {
-            "status": "ok",
-            "message": "3 Buchungen importiert",
-            "file": "test.sta",
-            "account": "Fyrst (1200)",
-        }
-
-        result = runner.invoke(
-            app, ["import-statements", "--account", "Fyrst (1200)", "--json"]
-        )
-        assert result.exit_code == 0
-        assert "importiert" in result.output
-        mock_upload.assert_called_once()
+        assert "mm export failed" in result.output and "Operation not permitted" in result.output
+        assert not any(request["submit"] == "import" for request in cli_web.requests)

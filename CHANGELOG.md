@@ -1,6 +1,16 @@
 ## [Unreleased]
 
+### Fixed
+
+- **Web commands run without hand-driven browser steps**: `bank-statements`, `pending-bookings`, `upload-statement` and `import-statements` drive the Collmex forms by field name and read the result from the page's HTML; no accessibility-snapshot refs are involved, so the reload Collmex triggers when the bank account changes no longer breaks them. The browser is configurable (`[web] browser`, `COLLMEX_WEB_BROWSER`) and falls back to an installed one, and the wrapper sets a short `PWTEST_SOCKETS_DIR` itself. (cognovis/collmex-cli#30)
+- **A web command no longer logs other sessions out needlessly**: Collmex allows one session per web user. An open playwright-cli session is reused and left open, a login happens only when Collmex shows the login form, and the command says so when it logged in. `[web] keep_session` / `COLLMEX_WEB_KEEP_SESSION=1` keep the browser for the next command. (cognovis/collmex-cli#30)
+- **The web password stays off the command line**: the login runs from a private file instead of a `playwright-cli fill` argument, and the password is removed from error text. (cognovis/collmex-cli#30)
+- **Statement imports keep days complete**: Collmex replaces every statement day an import touches. `import-statements` and `upload-statement` compare an MT940 file with the statement view row by row per day, by amount and text, upload only days Collmex does not hold completely, each of them complete, stop on a conflict, and confirm the result in the statement view. `--dry-run` shows the plan. `import-statements` starts at the last statement row instead of the last booking. (cognovis/collmex-cli#30)
+
 ### Changed
+
+- **`bank-status` reads the statement view**: `last_date` is the date of the last imported statement row per account, and an account without any statement row carries a `reason` instead. The API-based lookup reported `null` for accounts with statement rows; its `fiscal_year` and `booking_count` fields and the `--year` option are gone, and `--account` takes a config name or number. (cognovis/collmex-cli#30)
+- **Statement rows can carry notices**: a notice Collmex shows between statement rows, such as "Achtung: Saldo stimmt nicht!", appears in `bank-statements --json` as an entry with `status: "warning"` and in `pending-bookings --json` as `{"warning": ...}`. `bank-statements` gained `--to` and accepts ISO dates. `upload-statement` gained `--dry-run` and `--unchecked`, and its JSON result reports `imported` and `auto_booked`. (cognovis/collmex-cli#30)
 
 - **No Library copies in the repository**: the skills, agents and standards Library's per-repository sync committed under `.agents/`, `.claude/skills`, `.claude/agents` and `.codex/agents` are removed; they now come from the `cognovis` plugin. The toolchain version check that CI and the pre-push preflight run moved into the repository as `scripts/ci/check_toolchain_versions.py`, with its tests in `tests/`. (cognovis/collmex-cli#24)
 

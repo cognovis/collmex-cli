@@ -122,6 +122,82 @@ collmex unmatched --account 1200
 collmex unmatched --json
 ```
 
+### Bank Statements (Web UI)
+
+Collmex has no API for the bank statement view, the statement import and the
+"Zu buchen" list. These commands drive the web UI through
+[playwright-cli](https://www.npmjs.com/package/@playwright/cli) (`npm install -g @playwright/cli`).
+
+```bash
+# Date of the last imported statement row per account
+collmex bank-status --json
+
+# Statement rows with status pending, deferred, excluded or booked
+collmex bank-statements --all --from 2026-10-01 --status all --json
+
+# Everything still "Zu buchen" for one account
+collmex pending-bookings --account "Fyrst (1200)" --json
+
+# MoneyMoney -> Collmex; --dry-run shows the plan per day and uploads nothing
+collmex import-statements --dry-run
+collmex import-statements
+collmex upload-statement statement.sta --account "Fyrst (1200)"
+```
+
+Web credentials and account names live in `~/.config/collmex-cli/config.toml`:
+
+```toml
+[credentials]
+web_username = "..."
+web_password = "..."
+
+[bank_accounts]
+"Fyrst (1200)" = 1200
+
+# config name -> text of the account in Collmex's "Bankkonto" dropdown
+[bank_accounts_web]
+"Fyrst (1200)" = "Fyrst 12345678"
+
+# MoneyMoney account name -> config name
+[mm_accounts]
+"Fyrst Base" = "Fyrst (1200)"
+
+[web]
+browser = "chromium"   # optional: chromium, chrome, msedge, firefox, webkit
+session = "collmex"    # optional: playwright-cli session name
+keep_session = false   # optional: leave the browser open for the next command
+```
+
+`COLLMEX_WEB_BROWSER`, `COLLMEX_WEB_SESSION` and `COLLMEX_WEB_KEEP_SESSION=1`
+override the `[web]` section. Without a configured browser the first installed
+one of chromium, chrome, msedge, firefox, webkit is used.
+
+**One web session per user.** Collmex ends every other session of a web user
+when that user logs in again, including a browser a person has open. A command
+therefore reuses a playwright-cli session of the configured name when one is
+open, leaves it open, and logs in only when Collmex shows the login form; it
+says so on stderr when it did. A browser the command started itself is closed
+at the end, unless `keep_session` is set. Run a series of commands with
+`COLLMEX_WEB_KEEP_SESSION=1` and finish with `playwright-cli -s=collmex close`
+to log in once. Use a web user of its own for automation if people work in
+Collmex at the same time. playwright-cli keeps sessions per workspace (the
+nearest `.playwright` directory): when a session of the configured name is open
+in another workspace, the command stops instead of starting a second browser.
+
+**Imports replace whole days.** Collmex replaces every statement day an import
+file touches: a file with part of a day removes the unbooked rows Collmex had
+for that day and breaks the balance. `import-statements` and `upload-statement`
+compare an MT940 file with the statement view row by row per day: a Collmex
+row counts as a row of the file when amount, purpose and name are equal
+(ignoring spaces and punctuation); a day where rows of equal amount
+cannot be told apart by their text stops the import. A day Collmex
+holds completely is left out, every other day is uploaded complete, and rows
+set to "Später buchen" or "Nicht buchen" on such a day return to "Zu buchen".
+The import stops without uploading when Collmex holds rows the file lacks or
+when an incomplete day already has booked rows. After the upload the statement
+view is read again and must show exactly the file's rows on each imported day.
+The MoneyMoney export must hold booked transactions only.
+
 ### Customer Invoices (Ausgangsrechnungen)
 
 ```bash
@@ -249,7 +325,7 @@ collmex vendors --json | jq '.[] | select(.city == "Berlin")'
 
 ## Workflow: Matching Bank Transactions
 
-1. Import bank statement (MT940) via Collmex Web UI
+1. Import bank statements: `collmex import-statements`
 2. Find unmatched transactions:
    ```bash
    collmex unmatched --json

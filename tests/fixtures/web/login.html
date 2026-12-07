@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Anmelden - Beispiel GmbH</title></head>
+<body>
+<table><tbody><tr><td>
+<table id="mainmenu"><tbody><tr><td><a href="/c.cmx?12345,1,back">Zurück</a></td><td></td><td><a href="/c.cmx?12345,1,acc">Buchhaltung</a> <a href="/c.cmx?12345,1,adm">Verwaltung</a></td></tr></tbody></table>
+<table id="helpmenu"><tbody><tr><td><a href="/c.cmx?12345,1,help">Hilfe</a></td><td><a href="/c.cmx?12345,1,logout">Abmelden</a></td></tr></tbody></table>
+</td></tr></tbody></table>
+<table id="content"><tbody><tr><td>
+<form name="form1" action="/c.cmx?12345,1,login" method="post">
+<input type="submit" name="logon" value="Anmelden">
+<table><tbody><tr><td>Kundennummer:</td><td>12345</td></tr>
+<tr><td><label for="group_benutzerId">Benutzer:</label></td><td><input type="text" name="group_benutzerId" id="group_benutzerId"></td></tr>
+<tr><td><label for="group_kennwort">Kennwort:</label></td><td><input type="password" name="group_kennwort" id="group_kennwort"></td></tr></tbody></table>
+</form>
+</td></tr></tbody></table>
+</body></html>

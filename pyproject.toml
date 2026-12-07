@@ -26,6 +26,7 @@ dependencies = [
     "fastapi>=0.116.0",
     "drafthorse>=2.4.0",
     "factur-x>=1.12",
+    "lxml>=5.0",
     "pikepdf>=8.0.0",
     "reportlab>=4.0.0",
     "saxonche>=12.9.0",
