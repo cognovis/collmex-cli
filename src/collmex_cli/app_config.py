@@ -30,8 +30,24 @@ def config_path() -> Path:
     return _config_dir() / "config.toml"
 
 
+class WebConfig(BaseModel):
+    """Settings of the playwright-cli browser session for the Collmex web UI."""
+
+    browser: str | None = Field(
+        default=None,
+        description="Browser or channel for playwright-cli (chromium, chrome, msedge, firefox, webkit)",
+    )
+    session: str = Field(default="collmex", description="playwright-cli session name")
+    keep_session: bool = Field(
+        default=False,
+        description="Leave a session this tool opened running, so the next command reuses its login",
+    )
+
+
 class AppConfig(BaseModel):
     """Application-level configuration loaded from TOML."""
+
+    web: WebConfig = Field(default_factory=WebConfig)
 
     bank_accounts: dict[str, int] = Field(
         default_factory=lambda: dict(DEFAULT_BANK_ACCOUNTS),
@@ -63,4 +79,5 @@ def load_config() -> AppConfig:
         bank_accounts=data.get("bank_accounts", dict(DEFAULT_BANK_ACCOUNTS)),
         bank_accounts_web=data.get("bank_accounts_web", {}),
         mm_accounts=data.get("mm_accounts", {}),
+        web=WebConfig(**data.get("web", {})),
     )

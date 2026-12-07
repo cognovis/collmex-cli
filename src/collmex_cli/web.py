@@ -1,25 +1,116 @@
 """Collmex web automation via playwright-cli.
 
-Handles operations not available through the CSV API:
-- Uploading bank statements (MT940/CAMT)
-- Querying pending bookings ("Zu buchen")
+Handles what the CSV API does not offer: the bank statement view, the statement
+import and the "Zu buchen" list.
 
-Requires playwright-cli to be installed.
-Web credentials are read from ~/.config/collmex-cli/config.toml [credentials] section
-(web_username / web_password, falls back to username / password).
+The browser is driven by form field name, never by accessibility-snapshot refs:
+each request runs as one ``playwright-cli run-code`` call on a page of its own
+and returns the resulting HTML, which is parsed here.
+
+Collmex allows one web session per user, and a login ends every other session
+of that user. An open playwright-cli session is therefore reused and left open,
+and a login happens only when Collmex shows the login form.
+
+Web credentials come from the ``[credentials]`` section of
+``~/.config/collmex-cli/config.toml`` (``web_username`` / ``web_password``,
+falling back to ``username`` / ``password``).
 """
 
 from __future__ import annotations
 
+import json
+import os
 import re
+import shutil
 import subprocess
+import tempfile
+from collections.abc import Callable
+from datetime import date, datetime, timedelta
 from pathlib import Path
+from typing import Any
+
+from lxml import html as lxml_html
 
 from .app_config import AppConfig, load_config
 from .config import CollmexConfig, get_config
 
-SESSION = "collmex"
 COLLMEX_BASE = "https://www.collmex.de"
+# Tried in this order when no browser is configured.
+BROWSER_CANDIDATES = ("chromium", "chrome", "msedge", "firefox", "webkit")
+# Lookback steps for finding the last imported statement row.
+LAST_DATE_LOOKBACK_DAYS = (92, 800)
+EARLIEST_STATEMENT_DATE = date(2000, 1, 1)
+COMMAND_TIMEOUT_SECONDS = 120
+
+ACCOUNT_FIELD = "group_bankkontoNr"
+STATUS_FIELD = "group_status"
+DATE_FROM_FIELD = "group_datumVon"
+DATE_TO_FIELD = "group_datumBis"
+FILE_FIELD = "group_fileName"
+LOGIN_USER_FIELD = "group_benutzerId"
+LOGIN_PASSWORD_FIELD = "group_kennwort"
+NO_STATEMENTS_TEXT = "Keine Umsätze gefunden"
+WARNING_KEY = "warning"
+STATUS_ALL = ""
+
+STATUS_BY_BOOKING_TEXT = {
+    "Zu buchen": "pending",
+    "Später buchen": "deferred",
+    "Nicht buchen": "excluded",
+}
+
+# One request: a page of its own in the session's browser context, so a tab
+# somebody else works in keeps its state. Reports the login form instead of
+# acting on it; the caller logs in and repeats the request.
+REQUEST_JS = """
+  const target = await page.context().newPage();
+  try {
+    await target.goto(args.url, {waitUntil: 'load'});
+    if (await target.locator('input[name=group_kennwort]').count())
+      return {login_required: true};
+    if (args.submit) {
+      for (const [name, value] of Object.entries(args.selects)) {
+        const select = `select[name="${name}"]`;
+        if (await target.inputValue(select) === value) continue;
+        // The account dropdown submits the form on change: the page reloads,
+        // and anything filled before the reload would be lost.
+        const reloads = /submit\\(/.test(await target.getAttribute(select, 'onchange') || '');
+        if (reloads)
+          await Promise.all([target.waitForEvent('load'), target.selectOption(select, value)]);
+        else
+          await target.selectOption(select, value);
+      }
+      for (const [name, value] of Object.entries(args.selects)) {
+        const shown = await target.inputValue(`select[name="${name}"]`);
+        if (shown !== value)
+          throw new Error(`Collmex shows option ${shown} in ${name} after selecting ${value}`);
+      }
+      for (const [name, value] of Object.entries(args.fills))
+        await target.fill(`input[name="${name}"]`, value);
+      for (const [name, path] of Object.entries(args.files))
+        await target.setInputFiles(`input[name="${name}"]`, path);
+      await Promise.all([target.waitForEvent('load'), target.click(`input[name="${args.submit}"]`)]);
+      await target.waitForLoadState('networkidle');
+    }
+    return {html: await target.content()};
+  } finally {
+    await target.close();
+  }
+"""
+
+LOGIN_JS = """
+  const target = await page.context().newPage();
+  try {
+    await target.goto(args.url, {waitUntil: 'load'});
+    await target.fill('input[name=group_benutzerId]', args.user);
+    await target.fill('input[name=group_kennwort]', args.password);
+    await target.click('input[name=logon]');
+    await target.waitForLoadState('networkidle');
+    return {logged_in: (await target.locator('input[name=group_kennwort]').count()) === 0};
+  } finally {
+    await target.close();
+  }
+"""
 
 
 class PlaywrightCliError(Exception):
@@ -30,568 +121,553 @@ class CollmexWebError(Exception):
     """Error during Collmex web automation."""
 
 
-def _pcli(*args: str, session: str = SESSION) -> str:
-    """Run a playwright-cli command and return stdout.
+# =============================================================================
+# playwright-cli process layer
+# =============================================================================
 
-    Raises PlaywrightCliError on non-zero exit.
+
+def _failure_reason(output: str) -> str:
+    """Reduce playwright-cli failure output to its message, without the stack."""
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    lines = [line for line in lines if not line.startswith("at ")]
+    for marker in ("PlaywrightError: ", "Error: "):
+        for index, line in enumerate(lines):
+            if marker in line:
+                reason = line.split(marker, 1)[1].lstrip("[").rstrip("]{ ")
+                follow = lines[index + 1] if index + 1 < len(lines) else ""
+                if marker == "PlaywrightError: " and follow.startswith("Run "):
+                    reason = f"{reason} ({follow.rstrip('] {')})"
+                if reason:
+                    return reason
+    return " ".join(lines)[-300:] if lines else "no output"
+
+
+def _socket_dir() -> Path:
+    """Return a short private directory for the playwright-cli daemon sockets.
+
+    The daemon's default lives under ``$TMPDIR``; a per-session temp directory
+    makes that path longer than a unix socket path may be.
     """
-    cmd = ["playwright-cli", f"-s={session}", *args]
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
-    if result.returncode != 0:
+    root = Path("/tmp") if Path("/tmp").is_dir() else Path(tempfile.gettempdir())
+    path = root / f"collmex-cli-{os.getuid()}"
+    path.mkdir(mode=0o700, exist_ok=True)
+    if path.stat().st_uid != os.getuid():
+        raise PlaywrightCliError(f"Socket directory {path} belongs to another user; set PWTEST_SOCKETS_DIR")
+    return path
+
+
+class PlaywrightSession:
+    """One named playwright-cli browser session.
+
+    ``open()`` attaches to the session when it is already open and starts a
+    browser otherwise; ``close()`` closes only a browser this object started.
+    """
+
+    def __init__(self, name: str, browser: str | None = None, keep_open: bool = False):
+        self.name = name
+        self.browser = browser
+        self.keep_open = keep_open
+        self.started_here = False
+        self._opened = False
+        self._workdir: Path | None = None
+        self._secrets: list[str] = []
+        self._env = dict(os.environ)
+        if not self._env.get("PWTEST_SOCKETS_DIR"):
+            self._env["PWTEST_SOCKETS_DIR"] = str(_socket_dir())
+
+    def _scrub(self, text: str) -> str:
+        for secret in self._secrets:
+            text = text.replace(secret, "***")
+        return text
+
+    def _cwd(self) -> Path:
+        # playwright-cli writes snapshot files into its working directory.
+        if self._workdir is None:
+            self._workdir = Path(tempfile.mkdtemp(prefix="collmex-cli-"))
+        return self._workdir
+
+    def _invoke(self, *args: str, session: bool = True) -> subprocess.CompletedProcess[str]:
+        cmd = ["playwright-cli", *([f"-s={self.name}"] if session else []), *args]
+        try:
+            return subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=COMMAND_TIMEOUT_SECONDS,
+                check=False,
+                env=self._env,
+                cwd=self._cwd(),
+            )
+        except FileNotFoundError as e:
+            raise PlaywrightCliError("playwright-cli is not installed (npm install -g @playwright/cli)") from e
+        except subprocess.TimeoutExpired as e:
+            command = next(a for a in args if not a.startswith("-"))
+            raise PlaywrightCliError(
+                f"playwright-cli {command} did not finish within {COMMAND_TIMEOUT_SECONDS} s"
+            ) from e
+
+    def _checked(self, *args: str, session: bool = True) -> str:
+        result = self._invoke(*args, session=session)
+        if result.returncode != 0:
+            command = next(a for a in args if not a.startswith("-"))
+            reason = self._scrub(_failure_reason(result.stderr + "\n" + result.stdout))
+            raise PlaywrightCliError(f"playwright-cli {command} failed: {reason}")
+        return result.stdout
+
+    def _open_sessions(self, *list_args: str) -> list[str]:
+        """Workspace labels under which `playwright-cli list` shows this session open."""
+        listing = self._checked("list", *list_args, session=False).split("\n### ")[0]
+        found: list[str] = []
+        workspace = ""
+        lines = listing.splitlines()
+        for index, line in enumerate(lines):
+            if line.endswith(":") and not line.startswith(("-", " ", "#")):
+                workspace = line[:-1]
+            elif line == f"- {self.name}:":
+                details = "\n".join(lines[index + 1 : index + 6]).split("\n- ")[0]
+                if re.search(r"status: open\b", details):
+                    found.append(workspace)
+        return found
+
+    def is_open(self) -> bool:
+        """Whether a session of this name is open already."""
+        return bool(self._open_sessions())
+
+    def open(self) -> None:
+        """Attach to the open session or start a browser for it."""
+        if self._opened:
+            return
+        if self.is_open():
+            # `open` on a live session would replace its browser and its login.
+            self._opened = True
+            return
+        # playwright-cli keeps sessions per workspace (the nearest .playwright directory).
+        # A session of this name in another workspace cannot be driven from here, and a
+        # second browser would log its Collmex user out.
+        elsewhere = self._open_sessions("--all")
+        if elsewhere:
+            raise PlaywrightCliError(
+                f"A playwright-cli session '{self.name}' is open in another workspace ({', '.join(elsewhere)}). "
+                "Run the command from that workspace or close the session there; a second browser "
+                "would log its Collmex user out."
+            )
+        self._start_browser()
+        self.started_here = True
+        self._opened = True
+
+    def _start_browser(self) -> None:
+        candidates = (self.browser,) if self.browser else BROWSER_CANDIDATES
+        failures: list[str] = []
+        for candidate in candidates:
+            result = self._invoke("open", f"--browser={candidate}")
+            if result.returncode == 0:
+                return
+            reason = _failure_reason(result.stderr + "\n" + result.stdout)
+            failures.append(f"{candidate}: {reason}")
+            if not re.search(r"not found|doesn't exist|not installed|install", reason, re.IGNORECASE):
+                break  # not a missing browser: another candidate would fail the same way
+        tried = "; ".join(failures)
+        if self.browser:
+            raise PlaywrightCliError(
+                f"Could not start the configured browser '{self.browser}' ({tried}). "
+                "Set [web] browser in config.toml or COLLMEX_WEB_BROWSER to an installed browser, "
+                f"one of: {', '.join(BROWSER_CANDIDATES)}."
+            )
         raise PlaywrightCliError(
-            f"playwright-cli {' '.join(args)} failed (rc={result.returncode}): "
-            f"{result.stderr.strip() or result.stdout.strip()}"
+            f"Could not start a browser for playwright-cli. Tried {tried}. "
+            "Install one (npx playwright install chromium) or set [web] browser in config.toml "
+            "or COLLMEX_WEB_BROWSER."
         )
-    return result.stdout
+
+    def run(self, code: str, secrets: tuple[str, ...] = (), **args: Any) -> Any:
+        """Run a Playwright snippet with ``args`` and return its JSON result.
+
+        The snippet goes through a private file, not the command line, so
+        argument values never show up in a process listing. ``secrets`` are
+        additionally removed from any error text.
+        """
+        self.open()
+        self._secrets.extend(s for s in secrets if s and s not in self._secrets)
+        fd, name = tempfile.mkstemp(prefix="run-", suffix=".js", dir=self._cwd())
+        path = Path(name)
+        try:
+            with os.fdopen(fd, "w") as handle:  # mkstemp creates the file with mode 0600
+                handle.write(f"async page => {{ const args = {json.dumps(args)};\n{code}\n}}")
+            output = self._checked("--raw", "run-code", f"--filename={path}")
+        finally:
+            path.unlink(missing_ok=True)
+        try:
+            return json.loads(output)
+        except json.JSONDecodeError as e:
+            raise PlaywrightCliError("playwright-cli run-code returned no JSON result") from e
+
+    def close(self) -> None:
+        """Close the browser when this object started it; leave a reused session open."""
+        try:
+            if self._opened and self.started_here and not self.keep_open:
+                self._invoke("close")
+        finally:
+            self._opened = False
+            if self._workdir is not None:
+                shutil.rmtree(self._workdir, ignore_errors=True)
+                self._workdir = None
 
 
-def _snapshot(session: str = SESSION) -> str:
-    """Take a page snapshot and return the accessibility tree content.
+# =============================================================================
+# HTML parsing
+# =============================================================================
 
-    playwright-cli snapshot saves to a YAML file and returns a markdown link.
-    This helper reads the YAML file and returns its content.
+
+def _text(element: Any) -> str:
+    """Visible text of an element with collapsed whitespace; <br> separates words."""
+    parts: list[str] = []
+
+    def walk(node: Any) -> None:
+        if isinstance(node.tag, str):
+            if node.tag == "br":
+                parts.append(" ")
+            parts.append(node.text or "")
+            for child in node:
+                walk(child)
+        parts.append(node.tail or "")
+
+    parts.append(element.text or "")
+    for child in element:
+        walk(child)
+    return " ".join("".join(parts).replace("\xa0", " ").split())
+
+
+def _document(page_html: str) -> Any:
+    return lxml_html.document_fromstring(page_html)
+
+
+def find_option_value(page_html: str, field: str, label: str) -> str:
+    """Return the value of the option of ``select[name=field]`` whose trimmed text is ``label``."""
+    selects = _document(page_html).xpath("//select[@name=$name]", name=field)
+    if not selects:
+        raise CollmexWebError(f"Collmex page has no field '{field}'; the page layout may have changed")
+    options = {_text(option): option.get("value", "") for option in selects[0].xpath(".//option")}
+    if label not in options:
+        available = ", ".join(repr(text) for text in options)
+        raise CollmexWebError(f"Option '{label}' not found in '{field}'. Available: {available}")
+    return options[label]
+
+
+def require_fields(page_html: str, names: list[str]) -> None:
+    """Fail when the page lacks a form control the request is about to use."""
+    doc = _document(page_html)
+    missing = [name for name in names if not doc.xpath("//*[@name=$name]", name=name)]
+    if missing:
+        raise CollmexWebError(
+            f"Collmex page has no field {', '.join(repr(m) for m in missing)}; the page layout may have changed"
+        )
+
+
+def parse_statement_rows(page_html: str) -> list[dict[str, str]]:
+    """Read the statement result table into one dict per transaction row.
+
+    The table is the innermost one whose header row holds ``Datum`` and
+    ``Betrag``. Keys are the header texts; unlabelled columns are dropped.
+    A single-cell row is a Collmex notice and comes back as ``{"warning": text}``
+    at its position. Other rows without a date in the ``Datum`` column (the
+    ``Summe`` row) are dropped. A page without the table must say that nothing
+    was found.
     """
-    output = _pcli("snapshot", session=session)
-    # Extract YAML file path from markdown link: - [Snapshot](.playwright-cli/xxx.yml)
-    match = re.search(r"\[Snapshot\]\(([^)]+\.yml)\)", output)
-    if not match:
-        return output  # fallback: return raw output
-    yaml_path = Path(match.group(1))
-    if not yaml_path.exists():
-        return output
-    return yaml_path.read_text()
+    doc = _document(page_html)
+    for table in reversed(doc.xpath("//table")):
+        rows = table.xpath("./tr | ./thead/tr | ./tbody/tr | ./tfoot/tr")
+        for index, row in enumerate(rows):
+            header = _cells(row)
+            if "Datum" in header and "Betrag" in header:
+                return _data_rows(header, rows[index + 1 :])
+    if NO_STATEMENTS_TEXT in _text(doc):
+        return []
+    raise CollmexWebError(
+        f"Collmex statement view shows neither a result table nor '{NO_STATEMENTS_TEXT}'; "
+        "the page layout may have changed"
+    )
 
 
-def _parse_snapshot_table(snapshot: str) -> list[dict[str, str]]:
-    """Parse an HTML data table from a playwright-cli snapshot into list of dicts.
+def _cells(row: Any) -> list[str]:
+    """Cell texts of a row, each repeated for its colspan so columns stay aligned."""
+    texts: list[str] = []
+    for cell in row.xpath("./td | ./th"):
+        span = cell.get("colspan", "1")
+        texts.extend([_text(cell)] * (int(span) if span.isdigit() else 1))
+    return texts
 
-    Looks for the table that contains columnheader elements (the data table),
-    skipping navigation and form layout tables. Rows with fewer cells than
-    headers (e.g. colspan warning rows) are skipped.
 
-    Handles playwright-cli YAML quoting: values with special chars are wrapped
-    in single quotes, e.g. ``- 'row "text with, commas"':`` or
-    ``- 'cell "text" [ref=e1]'``.
+def _data_rows(header: list[str], rows: list[Any]) -> list[dict[str, str]]:
+    date_column = header.index("Datum")
+    result: list[dict[str, str]] = []
+    for row in rows:
+        cells = _cells(row)
+        if len(cells) > date_column and parse_collmex_date(cells[date_column]) is not None:
+            result.append({name: cells[i] if i < len(cells) else "" for i, name in enumerate(header) if name})
+        elif len(row.xpath("./td | ./th")) == 1 and cells and cells[0]:
+            # A single-cell row between the data rows is a notice from Collmex,
+            # e.g. "Achtung: Saldo stimmt nicht!".
+            result.append({WARNING_KEY: cells[0]})
+    return result
+
+
+def parse_collmex_date(text: str) -> date | None:
+    """Parse ``DD.MM.YYYY``; anything else is no date."""
+    try:
+        return datetime.strptime(text.strip(), "%d.%m.%Y").date()  # noqa: DTZ007 - calendar date.
+    except ValueError:
+        return None
+
+
+def to_collmex_date(value: str | date) -> str:
+    """Format a date for a Collmex form field; accepts ``DD.MM.YYYY`` and ``YYYY-MM-DD``."""
+    if isinstance(value, date):
+        return value.strftime("%d.%m.%Y")
+    parsed = parse_collmex_date(value)
+    if parsed is None:
+        try:
+            parsed = date.fromisoformat(value.strip())
+        except ValueError as e:
+            raise CollmexWebError(f"Invalid date '{value}': use DD.MM.YYYY or YYYY-MM-DD") from e
+    return parsed.strftime("%d.%m.%Y")
+
+
+def parse_import_result(page_html: str) -> dict[str, int]:
+    """Read Collmex's answer to a statement import.
+
+    Collmex answers "Import erfolgreich. Es wurden N Bankumsätze importiert."
+    and, when it booked rows itself, "Davon wurden M automatisch gebucht."
+    A page without the first sentence did not confirm the import.
     """
-    rows: list[dict[str, str]] = []
-    lines = snapshot.strip().splitlines()
+    doc = _document(page_html)
+    for element in doc.xpath("//script | //style"):
+        element.drop_tree()
+    text = _text(doc)
+    imported = re.search(r"Es wurden (\d+) Bankums\S+ importiert", text)
+    if not imported:
+        raise CollmexWebError(
+            "Import submitted but Collmex did not confirm it — "
+            "check the statement view before importing again"
+        )
+    auto_booked = re.search(r"Davon wurden (\d+) automatisch gebucht", text)
+    return {
+        "imported": int(imported.group(1)),
+        "auto_booked": int(auto_booked.group(1)) if auto_booked else 0,
+    }
 
-    # Regexes that handle optional YAML single-quote wrapping:
-    #   - row "..."           or   - 'row "..."':
-    #   - cell "..." [ref=x]  or   - 'cell "..." [ref=x]'
-    ROW_RE = re.compile(r"""-\s*'?row\b""")
-    CELL_ROLES = r"(?:cell|gridcell|columnheader|rowheader)"
-    # Cell with quoted text (may have trailing [ref=...] or YAML quote)
-    CELL_TEXT_RE = re.compile(
-        rf"""-\s*'?{CELL_ROLES}\s+"(.*?)"\s*(?:\[|'|$)"""
-    )
-    # Empty cell (no text, just [ref=...])
-    CELL_EMPTY_RE = re.compile(
-        rf"""-\s*'?{CELL_ROLES}\s*\["""
-    )
 
-    headers: list[str] = []
-    current_cells: list[str] = []
-    current_row_has_columnheader = False
-    in_row = False
-    found_data_table = False
+# =============================================================================
+# Collmex pages
+# =============================================================================
 
-    def _save_row() -> None:
-        nonlocal headers, found_data_table
-        if current_row_has_columnheader:
-            # Filter out empty columnheaders (link/action columns)
-            headers[:] = [h for h in current_cells if h]
-            found_data_table = True
-        elif found_data_table:
-            # Filter out cells that match known non-data values (link text)
-            data_cells = [c for c in current_cells if c not in ("Anzeigen",)]
-            if len(data_cells) < len(headers) // 2:
-                return  # Skip colspan/warning rows
-            row_dict = {}
-            for i, h in enumerate(headers):
-                row_dict[h] = data_cells[i] if i < len(data_cells) else ""
-            rows.append(row_dict)
 
-    for line in lines:
-        stripped = line.strip()
-
-        if ROW_RE.match(stripped):
-            if in_row and current_cells:
-                _save_row()
-            current_cells = []
-            current_row_has_columnheader = False
-            in_row = True
-            continue
-
-        if in_row:
-            is_columnheader = "columnheader" in stripped
-            m = CELL_TEXT_RE.match(stripped)
-            if m:
-                current_cells.append(m.group(1))
-                if is_columnheader:
-                    current_row_has_columnheader = True
-            elif CELL_EMPTY_RE.match(stripped):
-                current_cells.append("")
-                if is_columnheader:
-                    current_row_has_columnheader = True
-
-    # Last row
-    if in_row and current_cells:
-        _save_row()
-
-    return rows
+def _web_setting(env_name: str, configured: str | None) -> str | None:
+    return os.environ.get(env_name) or configured or None
 
 
 class CollmexWeb:
-    """Web automation for Collmex using playwright-cli."""
+    """Collmex web UI operations."""
 
     def __init__(
         self,
         config: CollmexConfig | None = None,
         app_config: AppConfig | None = None,
-        session: str = SESSION,
+        session: PlaywrightSession | None = None,
+        on_notice: Callable[[str], None] | None = None,
     ):
         self.config = config or get_config()
         self.app_config = app_config or load_config()
-        self.session = session
-        self._browser_opened = False
-
-    def _pcli(self, *args: str) -> str:
-        """Run playwright-cli with this instance's session."""
-        return _pcli(*args, session=self.session)
-
-    def _select_option(self, ref: str, label: str) -> None:
-        """Select a <select> option by trimmed label text.
-
-        Collmex option texts have trailing spaces, so playwright-cli's
-        ``select`` (which does exact label matching) silently fails.
-        This helper uses JS eval to find the option whose trimmed text
-        matches and selects it by value.
-        """
-        js = (
-            "el => {"
-            "  for (let o of el.options) {"
-            "    if (o.text.trim() === '" + label.replace("'", "\\'") + "') {"
-            "      el.value = o.value;"
-            "      el.dispatchEvent(new Event('change', {bubbles: true}));"
-            "      return o.text.trim();"
-            "    }"
-            "  }"
-            "  return null;"
-            "}"
+        web = self.app_config.web
+        self.session = session or PlaywrightSession(
+            name=_web_setting("COLLMEX_WEB_SESSION", web.session) or "collmex",
+            browser=_web_setting("COLLMEX_WEB_BROWSER", web.browser)
+            or os.environ.get("PLAYWRIGHT_MCP_BROWSER")
+            or None,
+            keep_open=os.environ.get("COLLMEX_WEB_KEEP_SESSION", "").lower() in ("1", "true", "yes")
+            or web.keep_session,
         )
-        result = self._pcli("eval", js, ref)
-        if "null" in result and label not in result:
-            raise CollmexWebError(
-                f"Option '{label}' not found in dropdown {ref}"
-            )
+        self._notice = on_notice or (lambda _message: None)
+        self._account_options: dict[str, str] = {}
 
-    def _snapshot(self) -> str:
-        """Take a page snapshot and return accessibility tree content."""
-        return _snapshot(session=self.session)
-
-    def _ensure_browser(self) -> None:
-        """Open browser if not already open."""
-        if self._browser_opened:
-            return
-        self._pcli("open", COLLMEX_BASE)
-        self._browser_opened = True
+    def _url(self, page: str) -> str:
+        return f"{COLLMEX_BASE}/c.cmx?{self.config.customer_id},1,{page}"
 
     def _login(self) -> None:
-        """Log into Collmex web UI.
-
-        Uses stable Playwright role selectors for the Collmex login form:
-        - Login page URL: /cgi-bin/cgi.exe?{customer_id},0
-        - textbox "Benutzer:" → username
-        - textbox "Kennwort:" → password
-        - button "Anmelden"  → submit
-
-        The customer_id is already embedded in the login URL,
-        so only username and password need to be filled.
-        """
-        cid = self.config.customer_id
-        web_user = self.config.web_username or self.config.username
-        web_pass = self.config.web_password or self.config.password
-
-        if not web_user or not web_pass:
+        user = self.config.web_username or self.config.username
+        password = self.config.web_password or self.config.password
+        if not user or not password:
             raise CollmexWebError(
                 "No web credentials configured. "
                 "Set web_username/web_password in [credentials] section of config.toml"
             )
-
-        # Navigate to login page (customer_id in URL pre-fills Kundennummer)
-        self._pcli("goto", f"{COLLMEX_BASE}/cgi-bin/cgi.exe?{cid},0")
-
-        # Fill login form using Playwright role selectors (stable across sessions)
-        snapshot = self._snapshot()
-        user_ref = _find_ref_for_textbox(snapshot, "Benutzer:")
-        pass_ref = _find_ref_for_textbox(snapshot, "Kennwort:")
-        submit_ref = _find_ref_for_button(snapshot, "Anmelden")
-
-        if not all([user_ref, pass_ref, submit_ref]):
-            raise CollmexWebError(
-                "Login form not found. Expected textbox 'Benutzer:', "
-                "textbox 'Kennwort:', button 'Anmelden'"
-            )
-
-        self._pcli("fill", user_ref, web_user)
-        self._pcli("fill", pass_ref, web_pass)
-        self._pcli("click", submit_ref)
-
-    def _ensure_logged_in(self) -> None:
-        """Ensure we're logged into Collmex. Login if needed."""
-        self._ensure_browser()
-
-        # Check if already logged in (page title or "Abmelden" link present)
-        snapshot = self._snapshot()
-        if 'link "Abmelden"' in snapshot:
-            return
-
-        self._login()
-
-        # Verify login succeeded
-        snapshot = self._snapshot()
-        if 'link "Abmelden"' not in snapshot:
+        result = self.session.run(
+            LOGIN_JS,
+            secrets=(password,),
+            url=f"{COLLMEX_BASE}/cgi-bin/cgi.exe?{self.config.customer_id},0",
+            user=user,
+            password=password,
+        )
+        if not result.get("logged_in"):
             raise CollmexWebError("Login failed — check web_username/web_password in config.toml")
+        self._notice(
+            "Logged into the Collmex web UI. Collmex allows one session per web user: "
+            "any other session of this user, including an open browser, is now logged out."
+        )
+
+    def _request(
+        self,
+        page: str,
+        submit: str | None = None,
+        selects: dict[str, str] | None = None,
+        fills: dict[str, str] | None = None,
+        files: dict[str, str] | None = None,
+    ) -> str:
+        """Load a Collmex page, optionally submit its form, and return the HTML."""
+        args = {
+            "url": self._url(page),
+            "submit": submit,
+            "selects": selects or {},
+            "fills": fills or {},
+            "files": files or {},
+        }
+        result = self.session.run(REQUEST_JS, **args)
+        if result.get("login_required"):
+            self._login()
+            result = self.session.run(REQUEST_JS, **args)
+            if result.get("login_required"):
+                raise CollmexWebError("Collmex still shows the login form after a successful login")
+        return result["html"]
 
     def _resolve_account_web_name(self, account_name: str) -> str:
-        """Resolve account name to Collmex web dropdown text.
+        """Resolve a configured account name to its Collmex dropdown text."""
+        return self.app_config.bank_accounts_web.get(account_name, account_name)
 
-        Uses bank_accounts_web mapping from config, falls back to account_name itself.
-        """
-        web_mapping = self.app_config.bank_accounts_web
-        if account_name in web_mapping:
-            return web_mapping[account_name]
-        return account_name
-
-    def _navigate_to_import(self) -> None:
-        """Navigate to the bank statement import page."""
-        self._ensure_logged_in()
-        cid = self.config.customer_id
-        self._pcli("goto", f"{COLLMEX_BASE}/c.cmx?{cid},1,umsimp")
-
-    def _navigate_to_statement_view(self) -> None:
-        """Navigate to the bank statement view page."""
-        self._ensure_logged_in()
-        cid = self.config.customer_id
-        self._pcli("goto", f"{COLLMEX_BASE}/c.cmx?{cid},1,ums")
-
-    def upload_statement(self, file: Path, account_name: str) -> dict:
-        """Upload a bank statement (MT940/CAMT) file.
-
-        Correct sequence:
-        1. Navigate to /c.cmx?{cid},1,umsimp
-        2. snapshot → find combobox "Bankkonto:" → select account
-        3. snapshot → find "Choose File" / "Datei auswählen" button → click
-        4. upload <file>
-        5. snapshot → find button "Importieren" → click
-        6. snapshot → check for success/error message
-
-        Args:
-            file: Path to the MT940/CAMT file
-            account_name: Account name from config (e.g., "Fyrst (1200)")
-
-        Returns:
-            dict with status and message
-        """
-        if not file.exists():
-            raise CollmexWebError(f"File not found: {file}")
-
-        self._navigate_to_import()
-        snapshot = self._snapshot()
-
-        # Select bank account from dropdown
-        web_name = self._resolve_account_web_name(account_name)
-        select_ref = _find_ref_for_combobox(snapshot, "Bankkonto:")
-        if select_ref:
-            self._select_option(select_ref, web_name)
-
-        # Fresh snapshot after select (refs change)
-        snapshot = self._snapshot()
-
-        # Click the file input button, then upload
-        file_ref = (
-            _find_ref_for_button(snapshot, "Choose File")
-            or _find_ref_for_button(snapshot, "Datei auswählen")
-            or _find_ref_for_button(snapshot, "Choose")
-        )
-        if file_ref:
-            self._pcli("click", file_ref)
-        self._pcli("upload", str(file.resolve()))
-
-        # Fresh snapshot after upload (refs change)
-        snapshot = self._snapshot()
-
-        # Click import button
-        submit_ref = _find_ref_by_text(snapshot, "Importieren")
-        if not submit_ref:
-            submit_ref = _find_ref_by_text(snapshot, "Import")
-        if not submit_ref:
-            raise CollmexWebError("Import button not found — cannot submit upload form")
-        self._pcli("click", submit_ref)
-
-        # Check result
-        snapshot = self._snapshot()
-        if "Fehler" in snapshot or "Error" in snapshot:
-            error_msg = _extract_message(snapshot, "Fehler")
-            raise CollmexWebError(f"Import failed: {error_msg}")
-
-        if "keine neuen" in snapshot.lower():
-            return {
-                "status": "ok",
-                "message": "No new transactions to import",
-                "file": str(file),
-                "account": account_name,
-            }
-
-        if "importiert" in snapshot.lower():
-            success_msg = _extract_message(snapshot, "importiert") or "Import completed"
-            return {"status": "ok", "message": success_msg, "file": str(file), "account": account_name}
-
-        raise CollmexWebError(
-            "Import submitted but no success confirmation received — "
-            "check Collmex web UI to verify whether data was imported"
-        )
-
-    def get_pending_bookings(self, account_name: str) -> list[dict]:
-        """Get pending bookings ("Zu buchen") for a bank account.
-
-        Args:
-            account_name: Account name from config (e.g., "Geschaeftskonto")
-
-        Returns:
-            List of dicts with booking data
-        """
-        self._navigate_to_statement_view()
-        snapshot = self._snapshot()
-
-        # Select bank account
-        web_name = self._resolve_account_web_name(account_name)
-        account_ref = _find_ref_for_combobox(snapshot, "Bankkonto:")
-        if account_ref:
-            self._select_option(account_ref, web_name)
-
-        # Select status "Zu buchen"
-        status_ref = _find_ref_for_combobox(snapshot, "Status:")
-        if status_ref:
-            self._select_option(status_ref, "Zu buchen")
-
-        # Click search/display button
-        submit_ref = _find_ref_by_text(snapshot, "Anzeigen")
-        if not submit_ref:
-            submit_ref = _find_ref_by_text(snapshot, "Suchen")
-        if submit_ref:
-            self._pcli("click", submit_ref)
-
-        # Parse results table
-        snapshot = self._snapshot()
-        return _parse_snapshot_table(snapshot)
+    def _account_option(self, form_html: str, account_name: str) -> str:
+        if account_name not in self._account_options:
+            self._account_options[account_name] = find_option_value(
+                form_html, ACCOUNT_FIELD, self._resolve_account_web_name(account_name)
+            )
+        return self._account_options[account_name]
 
     def view_statements(
         self,
         account_name: str,
-        date_from: str | None = None,
+        date_from: str | date | None = None,
         status: str | None = None,
+        date_to: str | date | None = None,
     ) -> list[dict[str, str]]:
-        """View imported bank statements for an account (raw Collmex table).
+        """Return the rows of the bank statement view for an account.
 
         Args:
             account_name: Account name from config (e.g., "Fyrst (1200)")
-            date_from: Start date in DD.MM.YYYY format (optional, page default)
-            status: Filter by status — one of "Zu buchen", "Später buchen",
-                    "Nicht buchen", "Gebucht", or None for all.
+            date_from: Start date, DD.MM.YYYY or YYYY-MM-DD; None keeps the page default.
+            status: "Zu buchen", "Später buchen", "Nicht buchen", "Gebucht", or None for all.
+            date_to: End date; None means no upper bound.
 
         Returns:
-            List of raw row dicts as parsed from the Collmex table.
+            One dict per transaction row, keyed by the Collmex column headers.
         """
-        self._navigate_to_statement_view()
-        snapshot = self._snapshot()
-
-        # Select bank account from dropdown (first combobox = "Bankkonto:")
-        web_name = self._resolve_account_web_name(account_name)
-        account_ref = _find_ref_for_combobox(snapshot, "Bankkonto:")
-        if account_ref:
-            self._select_option(account_ref, web_name)
-
-        # Select status filter if provided
-        if status:
-            status_ref = _find_ref_for_combobox(snapshot, "Status:")
-            if status_ref:
-                self._select_option(status_ref, status)
-
-        # Fill date field if provided
+        form_html = self._request("ums")
+        require_fields(form_html, [ACCOUNT_FIELD, STATUS_FIELD, DATE_FROM_FIELD, DATE_TO_FIELD, "anzeigen"])
+        selects = {
+            ACCOUNT_FIELD: self._account_option(form_html, account_name),
+            # The filter is always set: Collmex may remember the last choice.
+            STATUS_FIELD: find_option_value(form_html, STATUS_FIELD, status or STATUS_ALL),
+        }
+        fills = {DATE_TO_FIELD: to_collmex_date(date_to) if date_to else ""}
         if date_from:
-            date_ref = _find_ref_for_textbox(snapshot, "Datum von:")
-            if date_ref:
-                self._pcli("fill", date_ref, date_from)
+            fills[DATE_FROM_FIELD] = to_collmex_date(date_from)
+        return parse_statement_rows(self._request("ums", submit="anzeigen", selects=selects, fills=fills))
 
-        # Click "Anzeigen" button
-        snapshot = self._snapshot()
-        submit_ref = _find_ref_for_button(snapshot, "Anzeigen")
-        if submit_ref:
-            self._pcli("click", submit_ref)
-
-        # Parse results
-        snapshot = self._snapshot()
-        return _parse_snapshot_table(snapshot)
+    def get_pending_bookings(self, account_name: str) -> list[dict[str, str]]:
+        """Return every "Zu buchen" row of a bank account, whatever its date."""
+        return self.view_statements(account_name, date_from=EARLIEST_STATEMENT_DATE, status="Zu buchen")
 
     def get_statements(
         self,
         account_name: str,
-        date_from: str | None = None,
+        date_from: str | date | None = None,
         status: str | None = None,
+        date_to: str | date | None = None,
     ) -> list[dict]:
-        """Get bank statements as structured dicts with normalized fields.
+        """Return bank statement rows with normalized fields.
 
-        Wraps view_statements() and normalises the raw Collmex table into
-        a machine-friendly format.  The "Buchung Nr" column encodes status:
-        - "Zu buchen"       → status="pending"
-        - "Später buchen"   → status="deferred"
-        - "Nicht buchen"    → status="excluded"
-        - a number (e.g. 9) → status="booked", booking_nr=9
-
-        Args:
-            account_name: Account name from config (e.g., "Fyrst (1200)")
-            date_from: Start date in DD.MM.YYYY format (optional)
-            status: Collmex status filter (German) or None for all.
+        The "Buchung Nr" column carries the status: "Zu buchen" is pending,
+        "Später buchen" deferred, "Nicht buchen" excluded, and a number is the
+        booking number of a booked row.
 
         Returns:
-            List of dicts with keys: date, name, purpose, amount, balance,
-            status ("pending"|"deferred"|"excluded"|"booked"),
-            booking_nr (int|None), account.
+            Dicts with date, name, purpose, amount, balance, status, booking_nr, account.
+            A Collmex notice between the rows is ``{"status": "warning", "message", "account"}``.
         """
-        raw_rows = self.view_statements(
-            account_name, date_from=date_from, status=status
-        )
-
-        STATUS_MAP = {
-            "Zu buchen": "pending",
-            "Später buchen": "deferred",
-            "Nicht buchen": "excluded",
-        }
-
         results: list[dict] = []
-        for row in raw_rows:
-            # Skip summary rows (e.g. "Summe" row with no date)
-            if not row.get("Datum", "").strip():
+        for row in self.view_statements(account_name, date_from=date_from, status=status, date_to=date_to):
+            if WARNING_KEY in row:
+                results.append({"status": "warning", "message": row[WARNING_KEY], "account": account_name})
                 continue
-            buchung = row.get("Buchung Nr", "").strip()
-            if buchung in STATUS_MAP:
-                st = STATUS_MAP[buchung]
-                booking_nr = None
-            elif buchung.isdigit():
-                st = "booked"
-                booking_nr = int(buchung)
+            booking = row.get("Buchung Nr", "").strip()
+            if booking in STATUS_BY_BOOKING_TEXT:
+                row_status, booking_nr = STATUS_BY_BOOKING_TEXT[booking], None
+            elif booking.isdigit():
+                row_status, booking_nr = "booked", int(booking)
             else:
-                st = buchung or "unknown"
-                booking_nr = None
-
+                row_status, booking_nr = booking or "unknown", None
+            name = next((value for key, value in row.items() if key.startswith("Name")), "")
             results.append({
                 "date": row.get("Datum", ""),
-                "name": row.get("Name, Konto Nr, Buchungstext", ""),
+                "name": name,
                 "purpose": row.get("Verwendungszweck", ""),
                 "amount": row.get("Betrag", ""),
                 "balance": row.get("Saldo", ""),
-                "status": st,
+                "status": row_status,
                 "booking_nr": booking_nr,
                 "account": account_name,
             })
-
         return results
 
+    def get_last_statement_date(self, account_name: str, today: date | None = None) -> dict:
+        """Find the date of the newest imported statement row of an account.
+
+        Looks at the recent past first and widens the range to the whole
+        account only when that holds no row.
+
+        Returns:
+            ``last_date``, or ``reason`` when the account has no statement row.
+        """
+        today = today or date.today()  # noqa: DTZ011 - statement dates follow the local calendar.
+        starts = [today - timedelta(days=days) for days in LAST_DATE_LOOKBACK_DAYS] + [EARLIEST_STATEMENT_DATE]
+        for checked_from in starts:
+            dates = [
+                parsed
+                for row in self.view_statements(account_name, date_from=checked_from)
+                if (parsed := parse_collmex_date(row.get("Datum", "")))
+            ]
+            if dates:
+                return {"last_date": max(dates)}
+        return {"reason": f"No statement row since {EARLIEST_STATEMENT_DATE}"}
+
+    def upload_statement(self, file: Path, account_name: str) -> dict[str, int]:
+        """Upload a bank statement file (MT940/CAMT) as it is.
+
+        Collmex replaces every statement day the file touches, so the file must
+        hold complete days; ``bank_import`` plans that for MT940 files.
+
+        Returns:
+            ``imported`` and ``auto_booked`` as Collmex reports them.
+        """
+        if not file.exists():
+            raise CollmexWebError(f"File not found: {file}")
+        form_html = self._request("umsimp")
+        require_fields(form_html, [ACCOUNT_FIELD, FILE_FIELD, "import"])
+        return parse_import_result(
+            self._request(
+                "umsimp",
+                submit="import",
+                selects={ACCOUNT_FIELD: self._account_option(form_html, account_name)},
+                files={FILE_FIELD: str(file.resolve())},
+            )
+        )
+
     def close(self) -> None:
-        """Close the browser session."""
-        if self._browser_opened:
-            try:
-                self._pcli("close")
-            except PlaywrightCliError:
-                pass
-            self._browser_opened = False
-
-
-# =============================================================================
-# Snapshot parsing helpers
-# =============================================================================
-
-
-def _extract_ref(line: str) -> str | None:
-    """Extract [ref=X] from a snapshot line."""
-    match = re.search(r'\[ref=([\w]+)\]', line)
-    return match.group(1) if match else None
-
-
-def _find_ref_for_textbox(snapshot: str, label: str) -> str | None:
-    """Find a textbox by its label and return its ref.
-
-    Matches lines like: - textbox "Benutzer:" [ref=e63]
-    """
-    for line in snapshot.splitlines():
-        if "textbox" in line and label in line:
-            return _extract_ref(line)
-    return None
-
-
-def _find_ref_for_button(snapshot: str, label: str) -> str | None:
-    """Find a button by its label and return its ref.
-
-    Matches lines like: - button "Anmelden" [ref=e51]
-    """
-    for line in snapshot.splitlines():
-        if "button" in line and label in line:
-            return _extract_ref(line)
-    return None
-
-
-def _find_ref_for_combobox(snapshot: str, label: str) -> str | None:
-    """Find a combobox by its label and return its ref.
-
-    Matches lines like: - combobox "Bankkonto:" [ref=e62]
-    """
-    for line in snapshot.splitlines():
-        if "combobox" in line and label in line:
-            return _extract_ref(line)
-    return None
-
-
-def _find_ref_by_role(snapshot: str, role: str) -> str | None:
-    """Find the first element with a given role and return its ref."""
-    for line in snapshot.splitlines():
-        if role in line.strip():
-            ref = _extract_ref(line.strip())
-            if ref:
-                return ref
-    return None
-
-
-def _find_all_refs_by_role(snapshot: str, role: str) -> list[str]:
-    """Find all elements with a given role and return their refs."""
-    refs = []
-    for line in snapshot.splitlines():
-        if role in line.strip():
-            ref = _extract_ref(line.strip())
-            if ref:
-                refs.append(ref)
-    return refs
-
-
-def _find_ref_by_text(snapshot: str, text: str) -> str | None:
-    """Find an element containing specific text and return its ref."""
-    for line in snapshot.splitlines():
-        if text in line:
-            ref = _extract_ref(line)
-            if ref:
-                return ref
-    return None
-
-
-def _extract_message(snapshot: str, keyword: str) -> str:
-    """Extract a message from snapshot containing a keyword."""
-    for line in snapshot.splitlines():
-        if keyword.lower() in line.lower():
-            # Clean up the line — remove role markers, refs, etc.
-            clean = re.sub(r'\[ref=\w+\]', '', line)
-            clean = re.sub(r'-\s*\w+\s+"', '', clean)
-            clean = clean.strip().strip('"')
-            if clean:
-                return clean
-    return ""
+        """Close the browser unless the session was open before."""
+        self.session.close()

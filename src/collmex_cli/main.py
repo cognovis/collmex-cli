@@ -1,9 +1,11 @@
 """Collmex CLI - LLM-friendly wrapper for Collmex accounting API."""
 
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import date
 from decimal import Decimal
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated
 
 import typer
 from pydantic import ValidationError
@@ -12,7 +14,7 @@ from rich.table import Table
 
 from . import __version__
 from .api import CollmexAuthError, CollmexError
-from .app_config import load_config
+from .app_config import AppConfig, load_config
 from .client import CollmexClient
 from .models import (
     Customer,
@@ -20,6 +22,9 @@ from .models import (
     Vendor,
     VendorInvoice,
 )
+
+if TYPE_CHECKING:
+    from .web import CollmexWeb
 
 
 def check_for_update() -> None:
@@ -626,30 +631,26 @@ def list_invoice_payments(
 
 @app.command("bank-status")
 def bank_status(
-    account: Annotated[int | None, typer.Option("--account", "-a", help="Single bank account number (default: all from config)")] = None,
-    year: Annotated[int | None, typer.Option("--year", "-y", help="Fiscal year")] = None,
+    account: Annotated[str | None, typer.Option("--account", "-a", help="Single bank account, by config name or number (default: all from config)")] = None,
     json_output: Annotated[bool, typer.Option("--json", "-j", help="Output as JSON")] = False,
 ) -> None:
-    """Show the date of the last bank statement import.
+    """Show the date of the last imported bank statement row per account.
 
-    Without --account, queries all bank accounts defined in
-    ~/.config/collmex-cli/config.toml.
+    Reads the Collmex statement view (web UI), so rows that are imported but
+    not booked yet count. Without --account, queries all bank accounts defined
+    in ~/.config/collmex-cli/config.toml.
 
-    Useful to know the start date for exporting new statements from MoneyMoney.
+    An account without any statement row has no last_date but a reason.
+
+    Requires playwright-cli.
     """
     from .app_config import config_path
 
     try:
         cfg = load_config()
-
-        # Single account or all configured accounts
-        if account is not None:
-            accounts = {"Account": account}
-        elif cfg.bank_accounts:
-            accounts = cfg.bank_accounts
-        else:
+        if not cfg.bank_accounts:
             err_console.print("[red]No bank accounts configured.[/red]")
-            err_console.print("Either use [bold]--account 1200[/bold] or configure accounts in:")
+            err_console.print("Configure accounts in:")
             err_console.print(f"  [dim]{config_path()}[/dim]")
             err_console.print()
             err_console.print("[dim]Example config.toml:[/dim]")
@@ -657,34 +658,38 @@ def bank_status(
             err_console.print('[dim]"Geschaeftskonto" = 1200[/dim]')
             raise typer.Exit(1)
 
+        if account is None:
+            names = list(cfg.bank_accounts)
+        else:
+            names = [n for n, nr in cfg.bank_accounts.items() if account in (n, str(nr))]
+            if not names:
+                err_console.print(f"[red]Account '{account}' is not in \\[bank_accounts] of config.toml.[/red]")
+                raise typer.Exit(1)
+
         results = []
-        with CollmexClient() as client:
-            for name, acct_nr in accounts.items():
-                result = client.get_last_bank_booking_date(
-                    bank_account=acct_nr,
-                    fiscal_year=year,
-                )
-                result["name"] = name
-                results.append(result)
+        with _collmex_web(cfg) as web:
+            for name in names:
+                found = web.get_last_statement_date(name)
+                results.append({"name": name, "account": cfg.bank_accounts[name], **found})
 
         if json_output:
             output_json(results if len(results) > 1 else results[0])
         else:
-            table = Table(title=f"Bank Status (fiscal year {results[0]['fiscal_year']})")
+            table = Table(title="Bank Status (statement view)")
             table.add_column("Account")
             table.add_column("Number", justify="right")
-            table.add_column("Last Booking", justify="center")
-            table.add_column("Bookings", justify="right")
+            table.add_column("Last Statement Row", justify="center")
             for r in results:
-                last = str(r["last_date"]) if r["last_date"] else "[yellow]none[/yellow]"
-                table.add_row(r["name"], str(r["account"]), last, str(r["booking_count"]))
+                last = str(r["last_date"]) if "last_date" in r else "[yellow]no statement row[/yellow]"
+                table.add_row(r["name"], str(r["account"]), last)
             console.print(table)
 
             # Show the overall earliest "last_date" as suggested MoneyMoney export start
-            dates = [r["last_date"] for r in results if r["last_date"]]
+            dates = [r["last_date"] for r in results if "last_date" in r]
             if dates:
-                earliest = min(dates)
-                console.print(f"\n[dim]Export from MoneyMoney starting: {earliest}[/dim]")
+                console.print(f"\n[dim]Export from MoneyMoney starting: {min(dates)}[/dim]")
+    except typer.Exit:
+        raise
     except Exception as e:  # noqa: BLE001 - CLI boundary converts failures to exit status 1.
         handle_error(e)
 
@@ -1139,24 +1144,53 @@ def _parse_customer_zugferd_items(items_json: str) -> list[dict[str, Decimal | s
 # =============================================================================
 
 
+@contextmanager
+def _collmex_web(cfg: AppConfig) -> Iterator[CollmexWeb]:
+    """Open the Collmex web session for one command and release it afterwards."""
+    from .web import CollmexWeb
+
+    web = CollmexWeb(app_config=cfg, on_notice=lambda message: err_console.print(f"[yellow]{message}[/yellow]"))
+    try:
+        yield web
+    finally:
+        web.close()
+
+
+def _print_import_result(result: dict, out: Console) -> None:
+    color = "dim" if result["dry_run"] or not result["imported"] else "green"
+    out.print(f"  [{color}]{result['message']}[/{color}]")
+    for day in result["days"]:
+        out.print(
+            f"  [dim]{day['day']}: {day['action']} "
+            f"(file {day['file_rows']} rows, Collmex {day['collmex_rows']} rows)[/dim]"
+        )
+    for warning in result["warnings"]:
+        err_console.print(f"  [yellow]{warning}[/yellow]")
+
+
 @app.command("upload-statement")
 def upload_statement(
     file: Annotated[str, typer.Argument(help="Path to MT940/CAMT bank statement file")],
     account: Annotated[str | None, typer.Option("--account", "-a", help="Bank account name from config")] = None,
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="Show which days would be imported, upload nothing")] = False,
+    unchecked: Annotated[bool, typer.Option("--unchecked", help="Upload the file as it is, without comparing its days with Collmex (needed for CAMT)")] = False,
     json_output: Annotated[bool, typer.Option("--json", "-j", help="Output as JSON")] = False,
 ) -> None:
-    """Upload a bank statement (MT940/CAMT) via Collmex web UI.
+    """Upload a bank statement file via the Collmex web UI.
 
-    Requires playwright-cli and a saved auth state. Create one with:
-        playwright-cli -s=collmex open https://www.collmex.de
-        # Log in manually
-        playwright-cli -s=collmex state-save ~/.local/share/collmex-cli/auth-state.json
-        playwright-cli -s=collmex close
+    Collmex replaces every statement day an import touches. An MT940 file is
+    therefore compared with the statement view first: days Collmex holds
+    completely are left out, every other day is uploaded complete.
+
+    With --unchecked the file goes up as it is; it must hold complete days.
     """
     from pathlib import Path
 
-    from .web import CollmexWeb, CollmexWebError, PlaywrightCliError
+    from .bank_import import import_statement
 
+    if unchecked and dry_run:
+        err_console.print("[red]--dry-run compares days and --unchecked skips that comparison; use one of them.[/red]")
+        raise typer.Exit(1)
     file_path = Path(file)
     if not file_path.exists():
         err_console.print(f"[red]File not found: {file}[/red]")
@@ -1170,20 +1204,23 @@ def upload_statement(
         raise typer.Exit(1)
 
     try:
-        web = CollmexWeb(app_config=cfg)
-        try:
-            result = web.upload_statement(file_path, account_name)
-        finally:
-            web.close()
+        with _collmex_web(cfg) as web:
+            if unchecked:
+                counts = web.upload_statement(file_path, account_name)
+                result = {
+                    "status": "ok", "file": str(file_path), "account": account_name, "dry_run": False,
+                    "days": [], "warnings": [], **counts,
+                    "message": f"{counts['imported']} Bankumsätze importiert, {counts['auto_booked']} automatisch gebucht",
+                }
+            else:
+                result = import_statement(web, file_path, account_name, dry_run=dry_run)
 
         if json_output:
             output_json(result)
         else:
-            console.print(f"[green]{result['message']}[/green]")
             console.print(f"File: {result['file']}")
             console.print(f"Account: {result['account']}")
-    except (PlaywrightCliError, CollmexWebError) as e:
-        handle_error(e)
+            _print_import_result(result, console)
     except Exception as e:  # noqa: BLE001 - CLI boundary converts failures to exit status 1.
         handle_error(e)
 
@@ -1191,25 +1228,26 @@ def upload_statement(
 @app.command("import-statements")
 def import_statements(
     account: Annotated[str | None, typer.Option("--account", "-a", help="Single account name from config (default: all)")] = None,
-    date_from: Annotated[str | None, typer.Option("--from", help="Export start date (YYYY-MM-DD, default: last booking date)")] = None,
-    all_accounts: Annotated[bool, typer.Option("--all", help="Process all configured MoneyMoney accounts")] = False,
+    date_from: Annotated[str | None, typer.Option("--from", help="Export start date (YYYY-MM-DD, default: date of the last statement row in Collmex)")] = None,
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="Export and compare, show which days would be imported, upload nothing")] = False,
     json_output: Annotated[bool, typer.Option("--json", "-j", help="Output as JSON")] = False,
 ) -> None:
     """Import bank statements from MoneyMoney into Collmex.
 
-    Full roundtrip:
-    1. Get last import date from Collmex (bank-status)
-    2. Export from MoneyMoney via `mm export` (sta format)
-    3. Upload each .sta file to Collmex web UI
+    Per account:
+    1. Read the date of the last statement row from the Collmex statement view
+    2. Export from MoneyMoney via `mm export` (sta format) from that date
+    3. Compare the export with the statement view day by day and upload only
+       the days Collmex does not hold completely, each of them complete
 
-    Requires MoneyMoney to be running and unlocked.
-    Requires playwright-cli with a saved Collmex session.
+    The export must hold booked transactions only. Requires MoneyMoney to be
+    running and unlocked, and playwright-cli.
     """
     import subprocess
     import tempfile
     from pathlib import Path
 
-    from .web import CollmexWeb, CollmexWebError, PlaywrightCliError
+    from .bank_import import import_statement
 
     try:
         cfg = load_config()
@@ -1223,113 +1261,78 @@ def import_statements(
         # Determine which accounts to process
         if account:
             # Find MM account(s) mapping to this config account
-            mm_pairs = [
-                (mm, cfg_name)
-                for mm, cfg_name in cfg.mm_accounts.items()
-                if cfg_name == account
-            ]
+            mm_pairs = [(mm, cfg_name) for mm, cfg_name in cfg.mm_accounts.items() if cfg_name == account]
             if not mm_pairs:
                 # Maybe user passed the MM name directly
                 if account in cfg.mm_accounts:
                     mm_pairs = [(account, cfg.mm_accounts[account])]
                 else:
-                    err_console.print(
-                        f"[red]Account '{account}' not found in mm_accounts config.[/red]"
-                    )
+                    err_console.print(f"[red]Account '{account}' not found in mm_accounts config.[/red]")
                     raise typer.Exit(1)
         else:
             mm_pairs = list(cfg.mm_accounts.items())
 
-        # Get last booking dates for start date determination
-        last_dates: dict[str, date | None] = {}
-        if not date_from:
-            with CollmexClient() as client:
-                for _mm_name, cfg_name in mm_pairs:
-                    acct_nr = cfg.bank_accounts.get(cfg_name)
-                    if acct_nr:
-                        result = client.get_last_bank_booking_date(bank_account=acct_nr)
-                        last_dates[cfg_name] = result.get("last_date")
-
         results = []
-        web = CollmexWeb(app_config=cfg)
-        try:
-            for mm_name, cfg_name in mm_pairs:
-                console.print(f"\n[bold]{cfg_name}[/bold] (MoneyMoney: {mm_name})")
+        failed = False
+        progress = err_console if json_output else console  # stdout holds the JSON alone
+        with _collmex_web(cfg) as web, tempfile.TemporaryDirectory(prefix="collmex-mm-") as workdir:
+            for index, (mm_name, cfg_name) in enumerate(mm_pairs):
+                progress.print(f"\n[bold]{cfg_name}[/bold] (MoneyMoney: {mm_name})")
 
-                # Determine export start date
-                if date_from:
-                    start = date_from
-                elif last_dates.get(cfg_name):
-                    start = str(last_dates[cfg_name])
-                else:
-                    err_console.print(
-                        "  [yellow]No last booking date found, skipping.[/yellow]"
-                    )
+                # The export starts on the day of the last statement row, so rows that
+                # arrived later on that day are seen; the day comparison sorts them out.
+                start = date_from or web.get_last_statement_date(cfg_name).get("last_date")
+                if not start:
+                    err_console.print("  [yellow]No statement row found in Collmex, skipping.[/yellow]")
                     err_console.print("  Use --from DATE to specify a start date.")
                     continue
 
-                console.print(f"  Exporting from {start}...")
-
-                # Export from MoneyMoney via mm CLI
-                with tempfile.NamedTemporaryFile(suffix=".sta", delete=False) as tmp:
-                    tmp_path = Path(tmp.name)
+                progress.print(f"  Exporting from {start}...")
+                export_path = Path(workdir) / f"export-{index}.sta"
+                mm_result = subprocess.run(
+                    ["mm", "export", "-a", mm_name, "--from", str(start), "--format", "sta", "-o", str(export_path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+                if mm_result.returncode != 0:
+                    failed = True
+                    err_console.print(
+                        f"  [red]mm export failed:[/red] {(mm_result.stderr or mm_result.stdout).strip()}"
+                    )
+                    continue
+                if not export_path.exists() or export_path.stat().st_size == 0:
+                    progress.print("  [dim]No transactions to export.[/dim]")
+                    continue
 
                 try:
-                    mm_result = subprocess.run(
-                        [
-                            "mm",
-                            "export",
-                            "-a",
-                            mm_name,
-                            "--from",
-                            start,
-                            "--format",
-                            "sta",
-                            "-o",
-                            str(tmp_path),
-                        ],
-                        capture_output=True,
-                        text=True,
-                        timeout=30,
-                        check=False,
-                    )
-                    if mm_result.returncode != 0:
-                        err_console.print(
-                            f"  [red]mm export failed:[/red] {mm_result.stderr.strip()}"
-                        )
-                        continue
-
-                    # Check if file has content
-                    if not tmp_path.exists() or tmp_path.stat().st_size == 0:
-                        console.print("  [dim]No new transactions to export.[/dim]")
-                        continue
-
-                    console.print(
-                        f"  Uploading {tmp_path.name} ({tmp_path.stat().st_size} bytes)..."
-                    )
-
-                    # Upload to Collmex
-                    upload_result = web.upload_statement(tmp_path, cfg_name)
-                    console.print(f"  [green]{upload_result['message']}[/green]")
-                    results.append(upload_result)
-
-                finally:
-                    tmp_path.unlink(missing_ok=True)
-
-        finally:
-            web.close()
+                    result = import_statement(web, export_path, cfg_name, dry_run=dry_run)
+                except Exception as e:  # noqa: BLE001 - one account's failure must not hide the others' results.
+                    failed = True
+                    err_console.print(f"  [red]Error:[/red] {e}")
+                    continue
+                result["file"] = f"mm export {mm_name}"
+                _print_import_result(result, progress)
+                results.append(result)
 
         if json_output:
             output_json(results)
-        elif not results:
-            console.print("\n[dim]No statements were imported.[/dim]")
         else:
-            console.print(f"\n[green]Done: {len(results)} account(s) imported.[/green]")
+            imported = sum(r["imported"] for r in results)
+            console.print(f"\n[dim]{imported} statement rows imported across {len(results)} account(s).[/dim]")
+        if failed:
+            raise typer.Exit(1)
 
-    except (PlaywrightCliError, CollmexWebError) as e:
-        handle_error(e)
+    except typer.Exit:
+        raise
     except Exception as e:  # noqa: BLE001 - CLI boundary converts failures to exit status 1.
         handle_error(e)
+
+
+def _print_statement_warnings(rows: list[dict], key: str) -> None:
+    for row in rows:
+        err_console.print(f"[yellow]{row[key]}[/yellow]")
 
 
 @app.command("pending-bookings")
@@ -1339,12 +1342,11 @@ def pending_bookings(
 ) -> None:
     """Show pending bookings ("Zu buchen") from Collmex web UI.
 
-    Lists imported but not yet booked bank transactions.
+    Lists imported but not yet booked bank transactions, whatever their date.
+    A notice Collmex shows between the rows comes back as {"warning": text}.
 
-    Requires playwright-cli and a saved auth state.
+    Requires playwright-cli.
     """
-    from .web import CollmexWeb, CollmexWebError, PlaywrightCliError
-
     cfg = load_config()
     account_name = account or next(iter(cfg.bank_accounts), None)
     if not account_name:
@@ -1353,26 +1355,23 @@ def pending_bookings(
         raise typer.Exit(1)
 
     try:
-        web = CollmexWeb(app_config=cfg)
-        try:
+        with _collmex_web(cfg) as web:
             bookings = web.get_pending_bookings(account_name)
-        finally:
-            web.close()
 
         if json_output:
             output_json(bookings)
-        else:
-            if not bookings:
-                console.print("[dim]No pending bookings found.[/dim]")
-                return
+            return
+        _print_statement_warnings([b for b in bookings if "warning" in b], "warning")
+        bookings = [b for b in bookings if "warning" not in b]
+        if not bookings:
+            console.print("[dim]No pending bookings found.[/dim]")
+            return
 
-            # Use keys from first row as columns
-            columns = list(bookings[0].keys())
-            rows = [[b.get(c, "") for c in columns] for b in bookings]
-            output_table(f"Pending Bookings ({account_name})", columns, rows)
-            console.print(f"\n[dim]Total: {len(bookings)} pending bookings[/dim]")
-    except (PlaywrightCliError, CollmexWebError) as e:
-        handle_error(e)
+        # Use keys from first row as columns
+        columns = list(bookings[0].keys())
+        rows = [[b.get(c, "") for c in columns] for b in bookings]
+        output_table(f"Pending Bookings ({account_name})", columns, rows)
+        console.print(f"\n[dim]Total: {len(bookings)} pending bookings[/dim]")
     except Exception as e:  # noqa: BLE001 - CLI boundary converts failures to exit status 1.
         handle_error(e)
 
@@ -1380,7 +1379,8 @@ def pending_bookings(
 @app.command("bank-statements")
 def bank_statements(
     account: Annotated[str | None, typer.Option("--account", "-a", help="Bank account name from config")] = None,
-    date_from: Annotated[str | None, typer.Option("--from", help="Start date DD.MM.YYYY")] = None,
+    date_from: Annotated[str | None, typer.Option("--from", help="Start date, DD.MM.YYYY or YYYY-MM-DD (default: Collmex's own default)")] = None,
+    date_to: Annotated[str | None, typer.Option("--to", help="End date, DD.MM.YYYY or YYYY-MM-DD (default: no end)")] = None,
     status: Annotated[str | None, typer.Option("--status", "-s", help="Filter: pending, deferred, excluded, booked, or all")] = None,
     json_output: Annotated[bool, typer.Option("--json", "-j", help="Output as JSON")] = False,
     all_accounts: Annotated[bool, typer.Option("--all", help="Query all configured bank accounts")] = False,
@@ -1393,12 +1393,13 @@ def bank_statements(
       excluded — "Nicht buchen" (intentionally skipped)
       booked   — has a Buchung Nr (booking document number)
 
+    A notice Collmex shows between the rows (e.g. "Achtung: Saldo stimmt
+    nicht!") is an entry with status "warning" and a message, at its position.
+
     Designed for LLM consumption with --json.
 
-    Requires playwright-cli and a saved auth state.
+    Requires playwright-cli.
     """
-    from .web import CollmexWeb, CollmexWebError, PlaywrightCliError
-
     # Map CLI status names to Collmex German filter values
     STATUS_TO_COLLMEX = {
         "pending": "Zu buchen",
@@ -1429,39 +1430,39 @@ def bank_statements(
         accounts = [first]
 
     try:
-        web = CollmexWeb(app_config=cfg)
-        try:
-            all_statements: list[dict] = []
+        all_statements: list[dict] = []
+        with _collmex_web(cfg) as web:
             for acct in accounts:
-                stmts = web.get_statements(acct, date_from=date_from, status=collmex_status)
-                all_statements.extend(stmts)
-        finally:
-            web.close()
+                all_statements.extend(
+                    web.get_statements(acct, date_from=date_from, status=collmex_status, date_to=date_to)
+                )
 
         if json_output:
             output_json(all_statements)
-        else:
-            if not all_statements:
-                console.print("[dim]No statements found.[/dim]")
-                return
+            return
+        warnings = [s for s in all_statements if s["status"] == "warning"]
+        for warning in warnings:
+            err_console.print(f"[yellow]{warning['account']}: {warning['message']}[/yellow]")
+        all_statements = [s for s in all_statements if s["status"] != "warning"]
+        if not all_statements:
+            console.print("[dim]No statements found.[/dim]")
+            return
 
-            columns = ["date", "amount", "status", "booking_nr", "name", "purpose"]
-            rows = [[s.get(c, "") for c in columns] for s in all_statements]
-            # Show account in title if single, add column if multiple
-            if len(accounts) > 1:
-                columns.insert(0, "account")
-                rows = [[s.get("account", "")] + r for s, r in zip(all_statements, rows)]
-            title = f"Bank Statements ({accounts[0]})" if len(accounts) == 1 else "Bank Statements (all accounts)"
-            output_table(title, columns, rows)
+        columns = ["date", "amount", "status", "booking_nr", "name", "purpose"]
+        rows = [[s.get(c, "") for c in columns] for s in all_statements]
+        # Show account in title if single, add column if multiple
+        if len(accounts) > 1:
+            columns.insert(0, "account")
+            rows = [[s.get("account", "")] + r for s, r in zip(all_statements, rows)]
+        title = f"Bank Statements ({accounts[0]})" if len(accounts) == 1 else "Bank Statements (all accounts)"
+        output_table(title, columns, rows)
 
-            # Summary by status
-            from collections import Counter
-            counts = Counter(s["status"] for s in all_statements)
-            parts = [f"{v} {k}" for k, v in sorted(counts.items())]
-            console.print(f"\n[dim]Total: {len(all_statements)} — {', '.join(parts)}[/dim]")
+        # Summary by status
+        from collections import Counter
+        counts = Counter(s["status"] for s in all_statements)
+        parts = [f"{v} {k}" for k, v in sorted(counts.items())]
+        console.print(f"\n[dim]Total: {len(all_statements)} — {', '.join(parts)}[/dim]")
 
-    except (PlaywrightCliError, CollmexWebError) as e:
-        handle_error(e)
     except Exception as e:  # noqa: BLE001 - CLI boundary converts failures to exit status 1.
         handle_error(e)
 

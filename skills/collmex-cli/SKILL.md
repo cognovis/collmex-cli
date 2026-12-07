@@ -28,13 +28,21 @@ collmex open-items --vendor --vendor-id <id> --json
 collmex bookings --vendor-id <id> --year <year> --json
 collmex unmatched --account <bank-ledger-account> --year <year> --json
 collmex bank-statements --account "<configured-name>" --status pending --json
+collmex pending-bookings --account "<configured-name>" --json
+collmex bank-status --json
 ```
 
 `vendor-match` checks exact IBAN, then exact VAT ID, then fuzzy name. Resolve an
 ambiguous match using verified invoice details; never invent a vendor ID.
 `bookings` and `unmatched` accept `--from`/`--to` ISO dates.
-`bank-statements --from` uses DD.MM.YYYY instead. Inspect help rather than
-transferring flags between commands. Avoid printing entire ledgers or customer
+`bank-statements --from`/`--to` accept DD.MM.YYYY and ISO dates. Inspect help rather than
+transferring flags between commands. `bank-statements`, `pending-bookings`,
+`bank-status`, `import-statements` and `upload-statement` use the Collmex web UI,
+which allows one session per web user: a login ends every other session of that
+user, so reuse an open `collmex` playwright-cli session (`COLLMEX_WEB_KEEP_SESSION=1`)
+and never run them while someone works in Collmex with the same user. A statement
+import replaces whole days; run `import-statements --dry-run` first and import
+only on the owner's word. Avoid printing entire ledgers or customer
 records; project only needed fields. `collmex test` checks the configured API
 connection and can contact the live accounting system.
 

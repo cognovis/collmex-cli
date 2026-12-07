@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Bankkonto-Auszug anzeigen - Beispiel GmbH</title></head>
+<body>
+<table><tbody><tr><td>
+<table id="mainmenu"><tbody><tr><td><a href="/c.cmx?12345,1,back">Zurück</a></td><td></td><td><a href="/c.cmx?12345,1,acc">Buchhaltung</a> <a href="/c.cmx?12345,1,adm">Verwaltung</a></td></tr></tbody></table>
+<table id="helpmenu"><tbody><tr><td><a href="/c.cmx?12345,1,help">Hilfe</a></td><td><a href="/c.cmx?12345,1,logout">Abmelden</a></td></tr></tbody></table>
+</td></tr></tbody></table>
+<table id="content"><tbody><tr><td>
+<form name="form1" action="/c.cmx?12345,1,ums" method="post" onsubmit="FormOnSubmit(this)">
+<input type="hidden" name="form_changed" value="">
+<input type="hidden" name="post_id" value="">
+<table><tbody><tr><td></td><td><a href="/c.cmx?12345,1,umsabh">Bankkonto-Auszug abholen (FinTS/HBCI)...</a></td><td><a href="/c.cmx?12345,1,umsbu">Buchen...</a></td></tr></tbody></table>
+<input type="submit" name="anzeigen" value="Anzeigen">
+<div class="group">
+<table><tbody><tr>
+<td class="lc"><label for="group_bankkontoNr">Bankkonto:</label>
+</td><td class="fc" nowrap><select name="group_bankkontoNr" id="group_bankkontoNr" size="1" onchange="form.onsubmit();form.submit()"><option selected value="1">Musterbank -Giro- Hamburg </option><option value="3">Kreditkarte </option><option value="4">Hausbank 11112222 </option><option value="5">Festgeld 11112233 </option></select>
+</td><td class="lc"><label for="group_firmaNr">Firma:</label>
+</td><td class="fc" nowrap><select name="group_firmaNr" id="group_firmaNr" size="1" onchange="form.onsubmit();form.submit()"><option selected value="1">Beispiel GmbH </option></select>
+</td><td class="lc"><label for="group_status">Status:</label>
+</td><td class="fc" nowrap><select name="group_status" id="group_status" size="1" onchange="form.form_changed.value=1"><option selected value="-1"> </option><option value="0">Zu buchen </option><option value="2">Später buchen </option><option value="1">Nicht buchen </option><option value="3">Gebucht </option></select>
+</td></tr><tr>
+<td class="lc"><label for="group_datumVon">Datum von:</label>
+</td><td class="fc" nowrap><input type="text" name="group_datumVon" id="group_datumVon" size="10" maxlength="10" value="01.03.2031" onchange="form.form_changed.value=1"> <div class="datepickr-wrapper"><div class="datepickr-calendar"><table><thead><tr><th>Mo</th><th>Di</th><th>Mi</th><th>Do</th><th>Fr</th><th>Sa</th><th>So</th></tr></thead><tbody><tr><td>1</td><td>2</td><td>3</td><td>4</td><td>5</td><td>6</td><td>7</td></tr></tbody></table></div></div>
+</td><td class="lc"><label for="group_datumBis">Datum bis:</label>
+</td><td class="fc" nowrap><input type="text" name="group_datumBis" id="group_datumBis" size="10" maxlength="10" value="" onchange="form.form_changed.value=1"> <div class="datepickr-wrapper"><div class="datepickr-calendar"><table><thead><tr><th>Mo</th><th>Di</th><th>Mi</th><th>Do</th><th>Fr</th><th>Sa</th><th>So</th></tr></thead><tbody><tr><td>1</td><td>2</td><td>3</td><td>4</td><td>5</td><td>6</td><td>7</td></tr></tbody></table></div></div>
+</td><td class="lc"><label for="group_betrag">Betrag:</label>
+</td><td class="fc" nowrap><input type="text" name="group_betrag" id="group_betrag" size="10" value="">
+</td></tr></tbody></table><br>
+</div>
+<div>
+
+</div>
+<input type="hidden" name="form_completely_transmitted" value="1">
+</form>
+</td></tr></tbody></table>
+</body></html>
