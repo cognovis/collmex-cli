@@ -3,7 +3,7 @@
 from datetime import date
 from typing import Self
 
-from .api import CollmexAPI, extract_new_object_id, find_new_object_id
+from .api import CollmexAPI, created_object_id
 from .config import CollmexConfig
 from .models import (
     AccountBalance,
@@ -290,17 +290,16 @@ class CollmexClient:
     # Vendor Invoices (Lieferantenrechnungen)
     # =========================================================================
 
-    def create_vendor_invoice(self, invoice: VendorInvoice) -> int:
+    def create_vendor_invoice(self, invoice: VendorInvoice) -> int | None:
         """Create a vendor invoice (books expense in accounting).
 
-        Args:
-            invoice: VendorInvoice object
-
         Returns:
-            Collmex booking number
+            The Collmex booking number, or None when Collmex confirmed the
+            CMXLRN write with a success message alone. An error message and
+            a response without any confirmation both raise.
         """
         rows = self.api.request(invoice.to_csv_row())
-        return extract_new_object_id(rows)
+        return created_object_id(rows)
 
     # =========================================================================
     # Customer Invoices
@@ -314,7 +313,7 @@ class CollmexClient:
         Errors are still raised by the underlying request via _check_errors.
         """
         rows = self.api.request(invoice.to_csv_row())
-        return find_new_object_id(rows)
+        return created_object_id(rows)
 
     # =========================================================================
     # Open Items (Offene Posten)

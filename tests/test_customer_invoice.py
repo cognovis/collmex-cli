@@ -8,7 +8,7 @@ from unittest.mock import patch
 import pytest
 from typer.testing import CliRunner
 
-from collmex_cli.api import CollmexError, extract_new_object_id, find_new_object_id
+from collmex_cli.api import CollmexError, find_new_object_id
 from collmex_cli.client import CollmexClient
 from collmex_cli.main import app
 from collmex_cli.models import AccountingDocument, CustomerInvoice, OpenItem
@@ -16,27 +16,18 @@ from collmex_cli.models import AccountingDocument, CustomerInvoice, OpenItem
 runner = CliRunner()
 
 
-class TestExtractNewObjectId:
-    """AC1/AC3: extract_new_object_id parses the Collmex NEW_OBJECT_ID record.
+class TestFindNewObjectId:
+    """find_new_object_id parses the Collmex NEW_OBJECT_ID record.
 
     The Collmex CSV convention is row[0] = record type, row[1] = first data
     field. The NEW_OBJECT_ID record format is ``NEW_OBJECT_ID;<id>``, so the
     booking number lives at row[1].
     """
 
-    def test_returns_booking_number(self):
-        """A real-shaped NEW_OBJECT_ID row yields the integer booking number."""
-        assert extract_new_object_id([["NEW_OBJECT_ID", "12345"]]) == 12345
-
     def test_non_numeric_id_raises(self):
         """A non-numeric booking number raises CollmexError."""
         with pytest.raises(CollmexError, match="Invalid NEW_OBJECT_ID"):
-            extract_new_object_id([["NEW_OBJECT_ID", "not-a-number"]])
-
-    def test_missing_new_object_id_raises(self):
-        """An empty response (no NEW_OBJECT_ID row) raises CollmexError."""
-        with pytest.raises(CollmexError, match="did not include NEW_OBJECT_ID"):
-            extract_new_object_id([])
+            find_new_object_id([["NEW_OBJECT_ID", "not-a-number"]])
 
     def test_find_returns_id_when_present(self):
         """find_new_object_id returns the booking number when the row is present."""
