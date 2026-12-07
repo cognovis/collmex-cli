@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [2026.12.0] - 2026-12-07
+
 ### Fixed
 
 - **A booking Collmex created without returning its number is no longer reported as failed**: `vendor-invoice` raised "response did not include NEW_OBJECT_ID" although Collmex had created the booking, so a retry booked it twice. Like `customer-invoice`, it now reports `created` with `buchungsnummer: null` when Collmex confirms the write with a success message, and both commands add a note to read the booking back instead of running the command again. A response with neither a booking number nor a success message is an error that says the outcome is unknown. (cognovis/collmex-cli#32)
