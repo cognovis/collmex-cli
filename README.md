@@ -279,6 +279,11 @@ collmex vendor-invoice --vendor-id 123 --invoice "INV-2024-001" \
 # → {"status": "created", "invoice": {...}, "buchungsnummer": 43}
 ```
 
+Collmex sometimes confirms a booking without returning its number. The command
+then still reports `created`, with `buchungsnummer: null` and a `note`: read the
+booking back (`collmex bookings`) and do not run the command again, or the
+invoice is booked twice. The same holds for `customer-invoice`.
+
 ### Invoice PDF Rendering
 
 Generate a cognovis-layout PDF from structured invoice data:

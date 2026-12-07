@@ -3,9 +3,11 @@
 import json
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 from typer.testing import CliRunner
 
+from collmex_cli.api import CollmexAPI
 from collmex_cli.client import CollmexClient
 from collmex_cli.main import app
 from collmex_cli.models import Vendor
@@ -371,6 +373,63 @@ class TestVendorInvoiceCommand:
         assert result.exit_code == 0
         data = json.loads(result.output)
         assert data["buchungsnummer"] == 67890
+        assert "note" not in data
+
+
+# =============================================================================
+# cognovis/collmex-cli#32: what counts as a created booking
+# =============================================================================
+
+SUCCESS = "MESSAGE;S;204020;Datenübertragung erfolgreich. Es wurden 1 Datensätze verarbeitet.\n"
+INVOICE_ARGS = {
+    "vendor-invoice": ["--vendor-id", "42"],
+    "customer-invoice": ["--customer-id", "10001"],
+}
+
+
+@pytest.fixture(params=sorted(INVOICE_ARGS))
+def invoice_command(request, monkeypatch):
+    """Run an invoice command through the real request parser against a canned HTTP response."""
+
+    def run(body: str):
+        def client(config=None):
+            instance = CollmexClient.__new__(CollmexClient)
+            instance.api = CollmexAPI(MagicMock(username="u", password="p", api_url="https://collmex.invalid"))
+            transport = httpx.MockTransport(lambda _request: httpx.Response(200, content=body.encode("iso-8859-1")))
+            instance.api._client = httpx.Client(transport=transport)
+            return instance
+
+        monkeypatch.setattr("collmex_cli.main.CollmexClient", client)
+        return runner.invoke(app, [
+            request.param, *INVOICE_ARGS[request.param],
+            "--invoice", "R-2026-001", "--date", "2026-05-21", "--net", "100.00", "--json",
+        ])
+
+    return run
+
+
+class TestCreatedBooking:
+    def test_success_message_without_number_is_created_with_a_no_retry_note(self, invoice_command):
+        result = invoice_command(SUCCESS)
+
+        assert result.exit_code == 0, result.output
+        data = json.loads(result.stdout)
+        assert (data["status"], data["buchungsnummer"]) == ("created", None)
+        assert "do not run the command again" in data["note"]
+
+    def test_error_message_fails_with_collmex_text(self, invoice_command):
+        result = invoice_command("MESSAGE;E;204001;Beleg bereits vorhanden\n")
+
+        assert result.exit_code == 1
+        assert "Beleg bereits vorhanden" in result.output
+        assert "created" not in result.output
+
+    def test_response_without_any_confirmation_is_not_reported_as_created(self, invoice_command):
+        result = invoice_command("")
+
+        assert result.exit_code == 1
+        assert "neither confirmed nor rejected" in result.output.replace("\n", " ")
+        assert "created" not in result.output
 
 
 # =============================================================================

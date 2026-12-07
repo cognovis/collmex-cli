@@ -24,9 +24,9 @@ class CollmexAuthError(CollmexError):
 def find_new_object_id(rows: list[list[str]]) -> int | None:
     """Return the Collmex object id from a NEW_OBJECT_ID row, or None if absent.
 
-    Some imports (e.g. CMXUMS customer invoices) confirm success with only a
-    MESSAGE row and never return a NEW_OBJECT_ID. Callers that can legitimately
-    succeed without an id should use this instead of extract_new_object_id.
+    Collmex can confirm a write (seen with CMXUMS and CMXLRN) with a success
+    MESSAGE row alone. The write happened; an error MESSAGE row has already
+    raised in the request.
     """
     for row in rows:
         if row and row[0] == "NEW_OBJECT_ID":
@@ -37,11 +37,18 @@ def find_new_object_id(rows: list[list[str]]) -> int | None:
     return None
 
 
-def extract_new_object_id(rows: list[list[str]]) -> int:
-    """Extract the Collmex booking number from a NEW_OBJECT_ID response row."""
+def created_object_id(rows: list[list[str]]) -> int | None:
+    """Return the booking number of a confirmed write, or None when Collmex gave none.
+
+    A write counts as confirmed by its NEW_OBJECT_ID row or by a success
+    MESSAGE row. A response with neither proves nothing about the ledger.
+    """
     object_id = find_new_object_id(rows)
-    if object_id is None:
-        raise CollmexError("Collmex response did not include NEW_OBJECT_ID for created booking")
+    if object_id is None and not any(row[:2] == ["MESSAGE", "S"] for row in rows):
+        raise CollmexError(
+            "Collmex neither confirmed nor rejected the booking. Read the bookings back "
+            "to see whether it exists before running the command again."
+        )
     return object_id
 
 

@@ -8,7 +8,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Annotated
 
 import typer
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 from rich.console import Console
 from rich.table import Table
 
@@ -748,6 +748,26 @@ def list_unmatched(
 # =============================================================================
 
 
+NO_BOOKING_NUMBER_NOTE = (
+    "Collmex created the booking but returned no booking number. "
+    "Read the booking back to find it; do not run the command again."
+)
+
+
+def _created_result(invoice: BaseModel, buchungsnummer: int | None) -> dict:
+    result = {"status": "created", "invoice": invoice.model_dump(), "buchungsnummer": buchungsnummer}
+    if buchungsnummer is None:
+        result["note"] = NO_BOOKING_NUMBER_NOTE
+    return result
+
+
+def _print_booking_number(buchungsnummer: int | None) -> None:
+    if buchungsnummer is None:
+        err_console.print(f"[yellow]{NO_BOOKING_NUMBER_NOTE}[/yellow]")
+    else:
+        console.print(f"Buchungsnummer: {buchungsnummer}")
+
+
 @app.command("customer-invoice")
 def create_customer_invoice(
     customer_id: Annotated[int, typer.Option("--customer-id", "-c", help="Customer ID")],
@@ -784,19 +804,12 @@ def create_customer_invoice(
             buchungsnummer = client.create_customer_invoice(invoice)
 
         if json_output:
-            output_json(
-                {
-                    "status": "created",
-                    "invoice": invoice.model_dump(),
-                    "buchungsnummer": buchungsnummer,
-                }
-            )
+            output_json(_created_result(invoice, buchungsnummer))
         else:
             console.print("[green]Customer invoice created successfully[/green]")
             console.print(f"Customer: {customer_id}")
             console.print(f"Invoice: {invoice_number}")
-            if buchungsnummer is not None:
-                console.print(f"Buchungsnummer: {buchungsnummer}")
+            _print_booking_number(buchungsnummer)
             console.print(f"Amount: {net} EUR (net)")
             console.print(f"Tax: {tax} EUR")
     except Exception as e:  # noqa: BLE001 - CLI boundary converts failures to exit status 1.
@@ -842,18 +855,12 @@ def create_vendor_invoice(
             buchungsnummer = client.create_vendor_invoice(invoice)
 
         if json_output:
-            output_json(
-                {
-                    "status": "created",
-                    "invoice": invoice.model_dump(),
-                    "buchungsnummer": buchungsnummer,
-                }
-            )
+            output_json(_created_result(invoice, buchungsnummer))
         else:
             console.print("[green]Vendor invoice created successfully[/green]")
             console.print(f"Vendor: {vendor_id}")
             console.print(f"Invoice: {invoice_number}")
-            console.print(f"Buchungsnummer: {buchungsnummer}")
+            _print_booking_number(buchungsnummer)
             console.print(f"Amount: {net_amount} EUR (net)")
     except Exception as e:  # noqa: BLE001 - CLI boundary converts failures to exit status 1.
         handle_error(e)
