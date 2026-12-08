@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Fixed
+
+- **A statement day with booked rows is imported instead of stopping the account**: `import-statements` and `upload-statement` stopped when the file added rows to a day on which Collmex already held a booked row, and left every later day of the account unimported. Collmex keeps the booked rows of a complete day and adds only the new ones, so such a day is now uploaded complete. After the upload every row booked before must still be booked under its booking number; otherwise the command fails and names the day. The plan shows the booked rows of a day. (cognovis/collmex-cli#35)
+
 ## [2026.12.0] - 2026-12-07
 
 ### Fixed

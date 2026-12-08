@@ -4,12 +4,17 @@ Collmex replaces every statement day an import file touches: a file holding
 part of a day removes the unbooked rows Collmex already had for that day and
 breaks the balance. A day is therefore imported complete or not at all, decided
 by comparing the file's rows of that day with Collmex's rows of that day.
+
+A complete day keeps its booked rows: Collmex recognises them and adds only
+the new ones (observed once, on one account). Each import therefore reads the
+statement view again and fails when a row booked before is no longer booked.
 """
 
 from __future__ import annotations
 
 import re
 import tempfile
+from collections import Counter
 from dataclasses import asdict, dataclass
 from datetime import date
 from decimal import Decimal
@@ -35,6 +40,8 @@ class DayPlan:
     collmex_rows: int
     # Rows Collmex holds as "Später buchen" / "Nicht buchen" that the import returns to "Zu buchen".
     status_reset: int = 0
+    # Booked rows Collmex holds on the day; an import must leave them booked.
+    booked_rows: int = 0
 
 
 def parse_collmex_amount(text: str) -> Decimal:
@@ -145,8 +152,8 @@ def plan_days(transactions: list[Transaction], collmex_rows: list[dict]) -> list
 
     - Collmex holds no row of the day: import.
     - Every row has its line and every line its row: skip.
-    - Every row has its line, lines are left over, no row is booked: import
-      the complete day; Collmex recognises the rows it has.
+    - Every row has its line and lines are left over: import the complete
+      day; Collmex recognises the rows it has, booked ones included.
     - Anything else is a conflict and stops the import of the account, as does
       a Collmex row on a day between the file's first and last day that the
       file does not hold at all.
@@ -167,21 +174,21 @@ def plan_days(transactions: list[Transaction], collmex_rows: list[dict]) -> list
                 f"{day}: {ambiguous} row(s) of equal amount cannot be told apart by their text; "
                 "compare this day by hand"
             )
-        elif unmatched_rows:
+            continue
+        if unmatched_rows:
             conflicts.append(
                 f"{day}: Collmex holds {unmatched_rows} row(s) that no row of the file matches by amount "
                 "and text; an import would remove them"
             )
-        elif not new_lines:
-            plans.append(DayPlan(day, "skip", file_rows, collmex_rows_count))
-        elif any(row["status"] == "booked" for row in rows):
-            conflicts.append(
-                f"{day}: the file adds {new_lines} row(s) to a day with booked rows; "
-                "what an import does to booked rows is not known, import this day by hand"
-            )
+            continue
+        booked = sum(1 for row in rows if row["status"] == "booked")
+        if not new_lines:
+            plans.append(DayPlan(day, "skip", file_rows, collmex_rows_count, booked_rows=booked))
         else:
             reset = sum(1 for row in rows if row["status"] in ("deferred", "excluded"))
-            plans.append(DayPlan(day, "import", file_rows, collmex_rows_count, status_reset=reset))
+            plans.append(
+                DayPlan(day, "import", file_rows, collmex_rows_count, status_reset=reset, booked_rows=booked)
+            )
     if file_days:
         conflicts.extend(
             f"{day}: Collmex holds {len(rows)} row(s), the file holds none for this day"
@@ -193,12 +200,23 @@ def plan_days(transactions: list[Transaction], collmex_rows: list[dict]) -> list
     return plans
 
 
+def _booked(rows: list[dict]) -> Counter:
+    """The booked rows of a day, each with its booking number."""
+    return Counter(
+        (row.get("booking_nr"), row["amount"], _squash(row.get("purpose", "")), _squash(row.get("name", "")))
+        for row in rows
+        if row["status"] == "booked"
+    )
+
+
 def import_statement(web: CollmexWeb, file: Path, account_name: str, dry_run: bool = False) -> dict:
     """Import the days of an MT940 file that Collmex does not hold completely.
 
     Reads Collmex's rows from the file's first day, plans every day, uploads a
     file reduced to the days to import, and reads the statement view again to
-    confirm that each imported day now holds exactly the file's rows.
+    confirm that each imported day now holds exactly the file's rows and that
+    every row booked before is booked under its booking number as often as
+    before: a booked row Collmex doubled would take the place of a new row.
     """
     statement = Statement.read(file)
     transactions = statement.transactions
@@ -209,7 +227,8 @@ def import_statement(web: CollmexWeb, file: Path, account_name: str, dry_run: bo
         return result
 
     first_day = min(t.day for t in transactions)
-    plans = plan_days(transactions, web.get_statements(account_name, date_from=first_day))
+    before = web.get_statements(account_name, date_from=first_day)
+    plans = plan_days(transactions, before)
     result["days"] = [asdict(plan) for plan in plans]
     import_days = {plan.day for plan in plans if plan.action == "import"}
     if not import_days:
@@ -237,10 +256,24 @@ def import_statement(web: CollmexWeb, file: Path, account_name: str, dry_run: bo
         for day in sorted(import_days)
         if _compare_day([t for t in transactions if t.day == day], in_collmex.get(day, [])) != (0, 0, 0)
     ]
+    booked_before = _rows_by_day(before)
+    changed = []
+    for day in sorted(import_days):
+        booked_after = _booked(in_collmex.get(day, []))
+        if any(booked_after[row] != count for row, count in _booked(booked_before.get(day, [])).items()):
+            changed.append(str(day))
+    # Both checks run for every day before either is reported. A day whose rows equal the
+    # file's is skipped by the next run, so this message is the only report of its bookings.
+    problems = []
     if wrong:
+        problems.append(f"the statement view differs from the file on {', '.join(wrong)}")
+    if changed:
+        problems.append(f"rows that were booked before are no longer booked as before on {', '.join(changed)}")
+    if problems:
         raise CollmexWebError(
-            f"Import ran ({result['imported']} rows), but the statement view differs from the file on "
-            f"{', '.join(wrong)} — check these days in Collmex before importing again"
+            f"Import ran ({result['imported']} rows), but {' and '.join(problems)}. Check these days and "
+            "their bookings in Collmex now, before importing again: a later import reports a day whose "
+            "rows equal the file's as complete and does not repeat the booking check"
         )
     result["message"] = (
         f"{result['imported']} Bankumsätze importiert, {result['auto_booked']} automatisch gebucht"

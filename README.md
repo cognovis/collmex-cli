@@ -193,9 +193,14 @@ row counts as a row of the file when amount, purpose and name are equal
 cannot be told apart by their text stops the import. A day Collmex
 holds completely is left out, every other day is uploaded complete, and rows
 set to "Später buchen" or "Nicht buchen" on such a day return to "Zu buchen".
-The import stops without uploading when Collmex holds rows the file lacks or
-when an incomplete day already has booked rows. After the upload the statement
-view is read again and must show exactly the file's rows on each imported day.
+The import stops without uploading when Collmex holds rows the file lacks.
+Booked rows of an uploaded day stay booked: Collmex recognises them and adds
+only the new rows. After the upload the statement view is read again and must
+show exactly the file's rows on each imported day, with every row booked
+before booked under its booking number as often as before; otherwise the
+command fails. Check the named day and its bookings in Collmex at once: its
+rows then equal the file's, so a later import skips the day without repeating
+that check.
 The MoneyMoney export must hold booked transactions only.
 
 ### Customer Invoices (Ausgangsrechnungen)
