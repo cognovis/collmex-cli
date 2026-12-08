@@ -42,7 +42,10 @@ which allows one session per web user: a login ends every other session of that
 user, so reuse an open `collmex` playwright-cli session (`COLLMEX_WEB_KEEP_SESSION=1`)
 and never run them while someone works in Collmex with the same user. A statement
 import replaces whole days; run `import-statements --dry-run` first and import
-only on the owner's word. Avoid printing entire ledgers or customer
+only on the owner's word. A day with booked rows is uploaded when the file holds
+the complete day; the command then fails if a row booked before is no longer
+booked as before. A later run does not repeat that failure, so check the named
+day and its bookings in Collmex at once. Avoid printing entire ledgers or customer
 records; project only needed fields. `collmex test` checks the configured API
 connection and can contact the live accounting system.
 

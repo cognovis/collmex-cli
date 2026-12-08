@@ -1167,9 +1167,10 @@ def _print_import_result(result: dict, out: Console) -> None:
     color = "dim" if result["dry_run"] or not result["imported"] else "green"
     out.print(f"  [{color}]{result['message']}[/{color}]")
     for day in result["days"]:
+        booked = f", {day['booked_rows']} booked" if day.get("booked_rows") else ""
         out.print(
             f"  [dim]{day['day']}: {day['action']} "
-            f"(file {day['file_rows']} rows, Collmex {day['collmex_rows']} rows)[/dim]"
+            f"(file {day['file_rows']} rows, Collmex {day['collmex_rows']} rows{booked})[/dim]"
         )
     for warning in result["warnings"]:
         err_console.print(f"  [yellow]{warning}[/yellow]")
