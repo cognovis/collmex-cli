@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Fixed
+
+- **`import-statements` pairs a row whose counterparty name holds a comma**: the statement view's name column was cut at its first comma, so a name like "Github, Inc. San Francisco" never equalled the file's name and the import stopped with "Collmex holds 1 row(s) that no row of the file matches" on every later run of that account. The file's name now has to equal the column up to any of its commas, still in full and never as a part of a longer name. (cognovis/collmex-cli#37)
+
 ## [2026.12.0] - 2026-12-07
 
 ### Fixed
