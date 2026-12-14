@@ -164,6 +164,46 @@ class TestPlanDays:
         with pytest.raises(ImportConflictError, match="2031-03-02: Collmex holds 1 row"):
             plan_days(transactions(), [row])
 
+    def test_name_with_a_comma_pairs_on_a_card_row(self):
+        # card accounts show only the name, which may hold a comma itself
+        line = Transaction(
+            date(2031, 3, 5), Decimal("-12.00"), "835?20Github, San Francisco?32Github, Inc. San Fra?33ncisco"
+        )
+        row = collmex_row("05.03.2031", "-12,00", purpose="Github, San Francisco") | {
+            "name": "Github, Inc. San Francisco"
+        }
+
+        assert [p.action for p in plan_days([line], [row])] == ["skip"]
+
+    def test_name_with_a_comma_pairs_on_a_giro_row(self):
+        line = Transaction(date(2031, 3, 5), Decimal("100.00"), "166?00Gutschrift?20RE 7?32Muster, Kunde GmbH")
+        row = collmex_row("05.03.2031", "100,00", purpose="RE 7") | {
+            "name": "Muster, Kunde GmbH, DE00 0000 0000, Gutschrift"
+        }
+
+        assert [p.action for p in plan_days([line], [row])] == ["skip"]
+
+    def test_giro_row_pairs_by_the_name_before_the_account_number(self):
+        line = Transaction(date(2031, 3, 5), Decimal("100.00"), "166?00Gutschrift?20RE 7?32Muster Kunde GmbH")
+        row = collmex_row("05.03.2031", "100,00", purpose="RE 7") | {
+            "name": "Muster Kunde GmbH, DE00 0000 0000, Gutschrift"
+        }
+
+        assert [p.action for p in plan_days([line], [row])] == ["skip"]
+
+    def test_row_without_a_name_pairs_by_purpose(self):
+        line = Transaction(date(2031, 3, 5), Decimal("100.00"), "166?00Gutschrift?20RE 7?32Muster Kunde GmbH")
+        row = collmex_row("05.03.2031", "100,00", purpose="RE 7") | {"name": ", DE00 0000 0000, Gutschrift"}
+
+        assert [p.action for p in plan_days([line], [row])] == ["skip"]
+
+    def test_name_that_is_part_of_a_comma_name_is_another_payment(self):
+        line = Transaction(date(2031, 3, 5), Decimal("-12.00"), "835?20Abo?32Github")
+        row = collmex_row("05.03.2031", "-12,00", purpose="Abo") | {"name": "Githubx, Inc."}
+
+        with pytest.raises(ImportConflictError, match="2031-03-05: Collmex holds 1 row"):
+            plan_days([line], [row])
+
     def test_reference_that_is_part_of_another_reference_is_another_payment(self):
         line = Transaction(date(2031, 3, 5), Decimal("100.00"), "166?00Gutschrift?20INV1234?32Muster Kunde GmbH")
 

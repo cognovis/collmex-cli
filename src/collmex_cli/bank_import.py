@@ -88,19 +88,25 @@ def _same_row(transaction: Transaction, row: dict) -> bool:
     """Whether a Collmex row shows this line of the file.
 
     The amount must be equal, the row's purpose must be the line's purpose,
-    and where both carry a name (the part before the first comma of the row's
-    name column) the names must be equal too. Texts are compared in full,
-    never as a part of one another: "INV123" is not "INV1234". A pair with no
-    text to compare proves nothing and does not match.
+    and where both carry a name the names must be equal too. The row's name
+    column reads "name, account number, booking text" on giro accounts and
+    just the name on card accounts, and a name may hold commas of its own, so
+    the line's name must equal the column up to one of its commas or the whole
+    column. Texts are compared in full, never as a part of one another:
+    "INV123" is not "INV1234". A pair with no text to compare proves nothing
+    and does not match.
     """
     if parse_collmex_amount(row["amount"]) != transaction.amount:
         return False
-    row_purpose, row_name = _squash(row.get("purpose", "")), _squash(row.get("name", "").split(",")[0])
+    row_purpose = _squash(row.get("purpose", ""))
+    parts = row.get("name", "").split(",")
+    # a column whose first part is empty names nobody; its later parts are the account and booking text
+    row_names = {_squash(",".join(parts[: end + 1])) for end in range(len(parts))} if _squash(parts[0]) else set()
     line_purpose, line_name = _line_identity(transaction.text)
     if row_purpose != line_purpose:
         return False
-    if row_name and line_name:
-        return row_name == line_name
+    if row_names and line_name:
+        return line_name in row_names
     return bool(row_purpose)
 
 
