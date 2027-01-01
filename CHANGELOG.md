@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Fixed
+
+- **`bookings` and `unmatched` show booking dates**: Collmex sends the document and booking date of a booking as `DD.MM.YYYY`, which was read as no date without a message. (cognovis/collmex-cli#40)
+
 ## [2026.12.1] - 2026-12-14
 
 ### Fixed

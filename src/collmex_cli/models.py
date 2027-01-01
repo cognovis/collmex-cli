@@ -29,13 +29,15 @@ def _parse_int(value: str, default: int = 0) -> int:
 
 
 def parse_collmex_date(value: str) -> date | None:
-    """Parse Collmex date format (YYYYMMDD) to date object.
+    """Parse a Collmex date, ``YYYYMMDD`` or ``DD.MM.YYYY`` (ACCDOC rows), to a date object.
 
     Handles float-formatted strings (e.g. "20260201.0") that occur when
     Collmex returns numeric date values that get parsed as floats.
     """
     if not value:
         return None
+    if m := re.fullmatch(r"(\d{2})\.(\d{2})\.(\d{4})", value):
+        return date(int(m[3]), int(m[2]), int(m[1]))
     # Handle float-formatted strings like "20260201.0"
     if "." in value:
         try:
